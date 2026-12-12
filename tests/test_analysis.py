@@ -356,6 +356,8 @@ def test_agent_search_read_analyze_suggest_then_approve_task(
         AnalysisResult.objects.get().source_snapshot["processing_request"]["instruction"]
         == instruction
     )
+    request = AnalysisResult.objects.get().source_snapshot["processing_request"]
+    assert request["capabilities"] == ["mail", "task"] and "action" not in request
     assert "提交季度报告" in client.get(response.url).content.decode()
     client.post(
         response.url + "approve/", {"version": task.version, "action_ids": [task.actions.get().pk]}

@@ -2,7 +2,7 @@
 {% load presentation %}
 {% block title %}处理结果 · 邮件助理{% endblock %}
 {% block content %}
-<div class="breadcrumb"><a href="{% url 'commands' %}">指令处理</a><span>/</span><span>任务详情</span></div>
+<div class="breadcrumb"><a href="{% url 'agent' %}">指令处理</a><span>/</span><span>任务详情</span></div>
 <div class="page-heading"><div><p class="eyebrow">EMAIL AGENT</p><h1>处理结果</h1><p>{{ task.mailbox.email_address }} · {{ task.provider|provider_label }} · {{ task.model_name }} · {{ task.timezone_name }}</p></div>
 <span class="status-badge" data-tone="{{ run.status|status_tone }}">{{ run.get_status_display }}</span></div>
 <section>

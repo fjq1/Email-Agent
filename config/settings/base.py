@@ -54,7 +54,7 @@ ASGI_APPLICATION = "config.asgi.application"
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.postgresql",
-        "NAME": env("POSTGRES_DB", default="email_agent"),
+        "NAME": env("POSTGRES_DB", default="email_agent_v2"),
         "USER": env("POSTGRES_USER", default="email_agent"),
         "PASSWORD": env("POSTGRES_PASSWORD"),
         "HOST": env("POSTGRES_HOST", default="127.0.0.1"),
@@ -166,7 +166,6 @@ LOGGING = {
     },
 }
 
-# Enable after the configured provider has passed the local acceptance checks.
-AGENT_COMMANDS_ENABLED = env.bool("AGENT_COMMANDS_ENABLED", default=False)
+# Use JSON actions only for providers that need this protocol.
 AGENT_JSON_PROVIDERS = env.list("AGENT_JSON_PROVIDERS", default=[])
 AGENT_REQUEST_SECONDS = env.int("AGENT_REQUEST_SECONDS", default=90)

@@ -6,11 +6,37 @@ from django.core.exceptions import ValidationError
 from django.http import Http404
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.cache import never_cache
-from django.views.decorators.http import require_GET, require_POST
+from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
+from email_agent.forms import AgentStartForm
 from email_agent.models import AgentTask, EmailMessage, TaskItem, UserPreference
 from email_agent.services import agent_runtime
 from email_agent.services.preferences import display_preference
+
+
+@login_required
+@require_http_methods(["GET", "POST"])
+@never_cache
+def index(request):
+    form = AgentStartForm(request.POST if request.method == "POST" else None, owner=request.user)
+    if request.method == "POST" and form.is_valid():
+        try:
+            task, created = agent_runtime.create_task(request.user, **form.cleaned_data)
+        except ValidationError as exc:
+            form.add_error(None, exc)
+        else:
+            if created:
+                try:
+                    agent_runtime.advance_task(request.user, task.pk, task.version)
+                except ValidationError as exc:
+                    messages.error(request, "；".join(exc.messages))
+            return redirect("agent_detail", task_id=task.pk)
+    tasks = (
+        AgentTask.objects.filter(run__owner=request.user, mailbox__owner=request.user)
+        .select_related("run", "mailbox")
+        .only("id", "mailbox__email_address", "run__status", "instruction", "created_at")[:20]
+    )
+    return render(request, "email_agent/agent.html", {"form": form, "tasks": tasks})
 
 
 def owned(request, task_id):

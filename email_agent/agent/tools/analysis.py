@@ -19,11 +19,7 @@ def analyze_email(task, args, budget):
         processing_options={
             **task.scope["options"],
             "instruction": task.goal,
-            "action": "draft_replies"
-            if "reply" in task.scope["capabilities"]
-            else "extract_tasks"
-            if "task" in task.scope["capabilities"]
-            else "summarize",
+            "capabilities": task.scope["capabilities"],
         },
     )
     if result.run.status != "succeeded":

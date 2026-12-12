@@ -4,7 +4,14 @@ from django.contrib import admin
 from django.contrib.auth import views as auth_views
 from django.urls import path
 
-from email_agent import agent_views, analysis_views, command_views, mail_views, review_views, views
+from email_agent import (
+    agent_views,
+    analysis_views,
+    mail_views,
+    preference_views,
+    review_views,
+    views,
+)
 
 urlpatterns = [
     path("admin/", admin.site.urls),
@@ -21,23 +28,19 @@ urlpatterns = [
     path("probes/<uuid:run_id>/review/", views.review_probe, name="review_probe"),
     path("probes/<uuid:run_id>/resume/", views.resume_run, name="resume_run"),
     path("mailboxes/setup/", mail_views.setup, name="mailbox_setup"),
-    path("agent/", command_views.index, {"preview": True}, name="agent_preview"),
+    path("agent/", agent_views.index, name="agent"),
     path("agent/tasks/<uuid:task_id>/", agent_views.detail, name="agent_detail"),
     path("agent/tasks/<uuid:task_id>/<str:operation>/", agent_views.act, name="agent_act"),
-    path("commands/", command_views.index, name="commands"),
-    path("commands/<uuid:plan_id>/", command_views.detail, name="command_detail"),
-    path("commands/<uuid:plan_id>/edit/", command_views.edit, name="command_edit"),
-    path("commands/<uuid:plan_id>/<str:operation>/", command_views.act, name="command_act"),
-    path("preferences/", command_views.preferences, name="preferences"),
+    path("preferences/", preference_views.preferences, name="preferences"),
     path(
         "preferences/model-provider/",
-        command_views.switch_model_provider,
+        preference_views.switch_model_provider,
         name="model_provider_switch",
     ),
-    path("preferences/<uuid:preference_id>/", command_views.preferences, name="preference_edit"),
+    path("preferences/<uuid:preference_id>/", preference_views.preferences, name="preference_edit"),
     path(
         "preferences/<uuid:preference_id>/action/",
-        command_views.preference_action,
+        preference_views.preference_action,
         name="preference_action",
     ),
     path("analyses/<uuid:analysis_id>/", analysis_views.detail, name="mail_analysis"),

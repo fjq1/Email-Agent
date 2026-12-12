@@ -8,7 +8,7 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from pydantic import Field
 
-from email_agent.intelligence.commands import PreferenceSuggestion, ProcessingOptions, SearchFilters
+from email_agent.intelligence.filters import PreferenceSuggestion, ProcessingOptions, SearchFilters
 from email_agent.intelligence.schemas import StructuredData
 from email_agent.models import AgentRun, MailboxAccount
 from email_agent.services.search import matches_metadata

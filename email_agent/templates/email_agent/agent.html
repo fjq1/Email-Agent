@@ -1,0 +1,26 @@
+{% extends "email_agent/base.html" %}
+{% load presentation %}
+{% block title %}指令处理 · 邮件助理{% endblock %}
+{% block content %}
+<div class="page-heading"><div><p class="eyebrow">ASK YOUR ASSISTANT</p><h1>指令处理</h1><p>从一句话开始，查找邮件、整理事项或准备回复。</p></div></div>
+<section>
+  <h2>这次想处理什么？</h2>
+  <p class="muted">可以检索处理邮件，也可以直接要求“向 example@gmail.com 写一封邮件，说明……”。新邮件会自动准备草稿，审核页支持连续对话修改，确认前不会发送。</p>
+  <p class="notice">提交后，Agent 将在所选邮箱内自动检索、读取相关邮件与会话，并把必要内容交给所选模型处理，可能产生多次调用费用。扩大范围会先征求同意。发送邮件或创建待办需另行确认。</p>
+  <form method="post">
+    {% csrf_token %}{{ form.as_p }}
+    <button>开始自动处理</button>
+  </form>
+  <p class="muted">默认处理 5 封，最多 10 封，最多扫描 30 项。时间不足时可分次继续。</p>
+</section>
+<section>
+  <h2>最近的指令</h2>
+  {% for task in tasks %}
+    <article class="mail-card">
+      <h3><a href="{% url 'agent_detail' task.id %}">{{ task.instruction|truncatechars:100 }}</a></h3>
+      <p>Agent · <span class="status-badge" data-tone="{{ task.run.status|status_tone }}">{{ task.run.get_status_display }}</span></p>
+      <p class="muted">{{ task.mailbox.email_address }} · {{ task.created_at|date:"Y-m-d H:i T" }}</p>
+    </article>
+  {% empty %}<p>还没有指令记录。</p>{% endfor %}
+</section>
+{% endblock %}

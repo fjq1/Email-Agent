@@ -21,7 +21,6 @@ from .content import checked_content, fingerprint, message_digest, review_snapsh
 
 
 def advance_proposal(proposal, *, decision=False, retry=None):
-    from email_agent.services.command_status import sync_proposal_plans
     from email_agent.workflows.review import advance_review
 
     try:
@@ -29,7 +28,6 @@ def advance_proposal(proposal, *, decision=False, retry=None):
     except RunBusyError:
         raise ValidationError("该审核单正在处理，请稍后刷新。") from None
     proposal.refresh_from_db()
-    sync_proposal_plans(proposal)
     return proposal
 
 

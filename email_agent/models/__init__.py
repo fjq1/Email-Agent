@@ -1,8 +1,8 @@
 from .agent import AgentTask, AgentTaskAction, AgentToolCall
 from .analysis import AnalysisResult, TaskCandidate, TaskSource
-from .commands import CommandAction, CommandItem, CommandPlan, UserPreference
 from .mailboxes import EmailMessage, MailboxAccount, OAuthAttempt
 from .operations import AgentRun, AuditEvent, OperationRecord
+from .preferences import UserPreference
 from .reviews import (
     ActionAttempt,
     ActionExecution,
@@ -16,9 +16,6 @@ __all__ = (
     "AgentTask",
     "AgentTaskAction",
     "AgentToolCall",
-    "CommandAction",
-    "CommandItem",
-    "CommandPlan",
     "UserPreference",
     "ActionAttempt",
     "ActionExecution",

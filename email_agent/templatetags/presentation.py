@@ -24,7 +24,7 @@ def review_label(value):
 
 @register.filter
 def status_tone(value):
-    if value in {"succeeded", "completed", "connected", "done", "accepted"}:
+    if value in {"succeeded", "connected", "done", "accepted"}:
         return "success"
     if value in {"failed", "reconnect_required"}:
         return "danger"
@@ -33,14 +33,12 @@ def status_tone(value):
         "waiting_input",
         "paused",
         "waiting_review",
-        "preview",
-        "ready",
         "unknown",
         "partial",
         "blocked",
     }:
         return "warning"
-    if value in {"approved", "running", "processing", "dispatching"}:
+    if value in {"approved", "running"}:
         return "info"
     return "neutral"
 

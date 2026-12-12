@@ -96,3 +96,23 @@ def test_thread_skips_out_of_scope_message_before_body_fetch(task, monkeypatch):
     assert seen == [first.pk] and len(result["messages"]) == 1
     with pytest.raises(ScopeRequired):
         dispatch(task, Budget(task), "2", "search_emails", {"subject": "different"})
+
+
+def test_search_reuses_page_size_and_stops_at_scan_limit(task, monkeypatch):
+    from email_agent.agent.policy import MAX_SCAN
+
+    sizes = []
+
+    def search(*a, **kwargs):
+        sizes.append(kwargs["page_size"])
+        assert kwargs["cursor"] == ("" if len(sizes) == 1 else "opaque")
+        return [], "opaque"
+
+    monkeypatch.setattr(mailboxes, "search_messages", search)
+    task.usage = {"scanned": MAX_SCAN - 2}
+    budget = Budget(task)
+    first = dispatch(task, budget, "a", "search_emails", {"limit": 3})
+    second = dispatch(task, budget, "b", "search_emails", {"page": first["page"], "limit": 1})
+    assert second["has_more"] and "page" not in second
+    assert "error" in dispatch(task, budget, "c", "search_emails", {})
+    assert sizes == [3, 3] and task.usage["scanned"] == MAX_SCAN

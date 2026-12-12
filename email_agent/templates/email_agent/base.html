@@ -26,7 +26,7 @@
   <nav aria-label="主导航">
     <p class="nav-caption">工作空间</p>
     <a {% if current == 'dashboard' or current == 'mailbox_messages' or current == 'mailbox_message' or current == 'mailbox_thread' or current == 'mail_analysis' %}class="active" aria-current="page"{% endif %} href="{% url 'dashboard' %}"><svg class="icon"><use href="#i-mail"/></svg>我的邮箱</a>
-    <a {% if current == 'commands' or current == 'command_detail' or current == 'command_edit' %}class="active" aria-current="page"{% endif %} href="{% url 'commands' %}"><svg class="icon"><use href="#i-spark"/></svg>指令处理</a>
+    <a {% if current == 'agent' or current == 'agent_detail' %}class="active" aria-current="page"{% endif %} href="{% url 'agent' %}"><svg class="icon"><use href="#i-spark"/></svg>指令处理</a>
     <a {% if current == 'action_reviews' or current == 'action_review' or current == 'action_review_edit' %}class="active" aria-current="page"{% endif %} href="{% url 'action_reviews' %}"><svg class="icon"><use href="#i-check"/></svg>审核记录</a>
     <a {% if current == 'tasks' or current == 'task_detail' %}class="active" aria-current="page"{% endif %} href="{% url 'tasks' %}"><svg class="icon"><use href="#i-task"/></svg>我的待办</a>
     <p class="nav-caption">管理</p>

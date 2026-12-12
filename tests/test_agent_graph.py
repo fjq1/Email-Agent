@@ -124,15 +124,15 @@ def test_cancel_and_budget(owner, scenario, monkeypatch):
         advance_task(owner, other.id, 2)
 
 
-def test_web_preview_then_cutover(
-    client, owner, scenario, monkeypatch, settings, django_user_model
-):
+def test_agent_only_entry_and_resume(client, owner, scenario, monkeypatch, django_user_model):
     from django.test import Client
 
-    from email_agent.models import AgentTask, CommandPlan
+    from email_agent.models import AgentTask
 
     client.force_login(owner)
-    assert "试用 Agent" in client.get("/commands/").content.decode()
+    assert client.get("/commands/").status_code == 404
+    assert client.post("/commands/", {}).status_code == 404
+    assert "开始自动处理" in client.get("/agent/").content.decode()
     monkeypatch.setattr(
         nodes,
         "decide",
@@ -154,22 +154,18 @@ def test_web_preview_then_cutover(
     csrf = Client(enforce_csrf_checks=True)
     csrf.force_login(owner)
     assert csrf.post(url + "cancel/", {"version": task.version}).status_code == 403
-    assert client.post("/commands/", data).url == url
-    assert not CommandPlan.objects.exists()
-    assert url in client.get("/commands/").content.decode()
+    assert client.post("/agent/", data).url == url
+    assert AgentTask.objects.filter(submission_key=data["submission_key"]).count() == 1
+    assert url in client.get("/agent/").content.decode()
     client.post(url + "respond/", {"answer": "上周", "version": task.version})
     client.post(url + "respond/", {"answer": "本周", "version": task.version})
     assert "上周" in client.get(url).content.decode()
     task.refresh_from_db()
     assert len(task.inputs) == 1 and task.run.status == "succeeded"
-    settings.AGENT_COMMANDS_ENABLED = True
-    assert "试用 Agent" not in client.get("/commands/").content.decode()
-    data["submission_key"] = str(uuid.uuid4())
-    assert client.post("/commands/", data).url.startswith("/agent/tasks/")
     client.force_login(django_user_model.objects.create_user(username="other"))
     assert client.get(url).status_code == 404
     assert client.post(url + "continue/").status_code == 404
-    assert url not in client.get("/commands/").content.decode()
+    assert url not in client.get("/agent/").content.decode()
 
 
 def test_pause_and_resume_without_resetting_limits(owner, scenario, monkeypatch, settings):
@@ -259,3 +255,15 @@ def test_unverified_answer_does_not_finish_as_success(owner, scenario, monkeypat
     task = advance_task(owner, scenario.id, 1)
     assert task.run.status == "partial" and task.result["reason"] == "unverified"
     assert "谎报" not in task.result["answer"]
+
+
+def test_unsupported_instruction_ends_without_tool_calls(owner, scenario, monkeypatch):
+    monkeypatch.setattr(
+        nodes, "initial_scope", lambda task: Scope(refusal="不支持删除邮件").model_dump(mode="json")
+    )
+    task = advance_task(owner, scenario.pk, 1)
+    assert task.result == {"answer": "不支持删除邮件", "reason": "unsupported"}
+    assert not task.calls.exists() and not task.actions.exists()
+    assert not mailbox_tools.mailboxes.mock_calls
+    with pytest.raises(ValidationError):
+        advance_task(owner, task.pk, task.version, "continue")

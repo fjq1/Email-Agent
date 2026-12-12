@@ -1,4 +1,4 @@
-"""Shared approval boundary for historical plans and agent tasks."""
+"""Shared approval boundary for Agent tasks."""
 
 from django.core.exceptions import ValidationError
 from django.utils import timezone
@@ -17,13 +17,13 @@ def selected_rows(queryset, ids):
         raise ValidationError("选择的项目无效。") from None
     rows = list(queryset.filter(pk__in=keys))
     if not keys or len(rows) != len(keys):
-        raise ValidationError("请选择本计划中有效的项目。")
+        raise ValidationError("请选择本任务中有效的项目。")
     return rows
 
 
-def freeze_batch(plan, owner, action_ids):
+def freeze_batch(task, owner, action_ids):
     rows = selected_rows(
-        plan.actions.select_related("proposal__run", "proposal__analysis__message__mailbox"),
+        task.actions.select_related("proposal__run", "proposal__analysis__message__mailbox"),
         action_ids,
     )
     manifest = []
@@ -31,7 +31,7 @@ def freeze_batch(plan, owner, action_ids):
     for item in rows:
         proposal = item.proposal
         if (
-            proposal.mailbox_id != plan.mailbox_id
+            proposal.mailbox_id != task.mailbox_id
             or proposal.version != item.proposal_version
             or proposal.content_hash != item.content_hash
             or proposal.review_state != "pending"
@@ -50,11 +50,11 @@ def freeze_batch(plan, owner, action_ids):
     return manifest
 
 
-def dispatch_batch(plan, owner):
+def dispatch_batch(task, owner):
     actions = {
-        row.pk: row for row in plan.actions.select_related("proposal").filter(dispatched_at=None)
+        row.pk: row for row in task.actions.select_related("proposal").filter(dispatched_at=None)
     }
-    remaining = [entry for entry in plan.approved_manifest if entry["action_id"] in actions]
+    remaining = [entry for entry in task.approved_manifest if entry["action_id"] in actions]
     for entry in remaining[:CHUNK_SIZE]:
         item = actions[entry["action_id"]]
         try:

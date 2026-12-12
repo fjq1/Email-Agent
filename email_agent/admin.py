@@ -11,7 +11,6 @@ from email_agent.models import (
     AnalysisResult,
     ApprovalDecision,
     AuditEvent,
-    CommandPlan,
     DraftTurn,
     EmailMessage,
     MailboxAccount,
@@ -98,11 +97,6 @@ class ActionAttemptAdmin(ReadOnlyAdmin):
 @admin.register(TaskItem)
 class TaskItemAdmin(ReadOnlyAdmin):
     list_display = ("title", "owner", "status", "due_date", "created_at")
-
-
-@admin.register(CommandPlan)
-class CommandPlanAdmin(ReadOnlyAdmin):
-    list_display = ("id", "mailbox", "status", "version", "created_at")
 
 
 @admin.register(UserPreference)

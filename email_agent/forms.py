@@ -4,7 +4,7 @@ import uuid
 
 from django import forms
 
-from email_agent.models import TaskItem
+from email_agent.models import MailboxAccount, TaskItem
 
 from .services.content import addresses, clean_zone
 
@@ -151,3 +151,34 @@ class TaskContentForm(VersionedForm):
         )
         data["dependencies"] = [str(item.pk) for item in self.cleaned_data["dependencies"]]
         return data
+
+
+class AgentStartForm(forms.Form):
+    mailbox = forms.ModelChoiceField(
+        label="本次处理的邮箱",
+        queryset=MailboxAccount.objects.none(),
+        empty_label="请选择本次使用的邮箱",
+    )
+    instruction = forms.CharField(
+        label="你的指令",
+        max_length=2000,
+        widget=forms.Textarea(attrs={"rows": 4}),
+        help_text="例如：总结最近7天关于项目进展的邮件，最多5封。",
+    )
+    timezone_name = forms.CharField(
+        label="日期解释时区",
+        max_length=80,
+        required=False,
+        help_text="留空使用该邮箱的已确认默认时区；没有偏好时使用应用默认值。",
+    )
+    submission_key = forms.UUIDField(widget=forms.HiddenInput, initial=uuid.uuid4)
+
+    def __init__(self, *args, owner, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["mailbox"].queryset = MailboxAccount.objects.filter(
+            owner=owner, status="connected"
+        )
+
+    def clean_timezone_name(self):
+        value = self.cleaned_data["timezone_name"]
+        return clean_zone(value) if value else ""

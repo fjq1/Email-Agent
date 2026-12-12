@@ -37,7 +37,7 @@ def draft_excerpt(content, signature):
 
 
 def prepare_new_proposal(owner, result, *, draft_id, mailbox_id, instruction, preferences):
-    """模型结果已保存到计划后再建审核单；重试只复用同一业务唯一键。"""
+    """模型结果保存到任务后再建审核单；重试只复用同一业务唯一键。"""
     with transaction.atomic():
         account = MailboxAccount.objects.select_for_update().get(pk=mailbox_id, owner=owner)
         key = f"compose:{draft_id}"

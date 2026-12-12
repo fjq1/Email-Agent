@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 
 from django.core.exceptions import ValidationError
 
-from email_agent.intelligence.commands import SearchFilters
+from email_agent.intelligence.filters import SearchFilters
 
 
 def date_bounds(filters, timezone_name):

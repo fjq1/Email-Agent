@@ -9,7 +9,7 @@ from langgraph.types import Command
 from email_agent.agent.graph import build_graph
 from email_agent.agent.policy import Budget, check_mailbox
 from email_agent.intelligence.structured import meter
-from email_agent.models import AgentRun, AgentTask, CommandPlan, MailboxAccount
+from email_agent.models import AgentRun, AgentTask, MailboxAccount
 from email_agent.services.audit import record_event
 from email_agent.services.content import clean_zone
 from email_agent.services.model_selection import check_task_model, selected_provider
@@ -33,8 +33,6 @@ def create_task(owner, *, mailbox, instruction, submission_key, timezone_name=""
         ):
             raise ValidationError("请重新打开指令页面。")
         return previous, False
-    if CommandPlan.objects.filter(submission_key=submission_key).exists():
-        raise ValidationError("提交标识已被使用，请刷新。")
     if not MailboxAccount.objects.filter(pk=mailbox.pk, owner=owner, status="connected").exists():
         raise ValidationError("请选择自己的已连接邮箱。")
     if not instruction.strip() or len(instruction) > 2000:
