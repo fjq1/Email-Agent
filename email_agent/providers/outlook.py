@@ -217,19 +217,24 @@ class OutlookProvider(MailProvider):
             message.attachments = []
         return message
 
-    def get_thread(self, token, thread_id, page_size, cursor=""):
+    def get_thread(self, token, thread_id, page_size, cursor="", folder="all", metadata_only=False):
+        path = {
+            "all": "/v1.0/me/messages",
+            "inbox": "/v1.0/me/mailFolders/inbox/messages",
+            "sent": "/v1.0/me/mailFolders/sentitems/messages",
+        }[folder]
         if cursor:
-            page = self.get_json(token, self._next_url(cursor))
+            page = self.get_json(token, self._next_url(cursor, path))
         else:
             # 不混用 $orderby，避免 Graph 对 filter/orderby 组合的限制。
             params = {
                 "$filter": f"conversationId eq '{thread_id.replace(chr(39), chr(39) * 2)}'",
-                "$select": f"{SUMMARY_FIELDS},body",
+                "$select": SUMMARY_FIELDS if metadata_only else f"{SUMMARY_FIELDS},body",
                 "$top": page_size,
             }
-            page = self.get_json(token, f"{API}/me/messages", params)
+            page = self.get_json(token, f"https://graph.microsoft.com{path}", params)
         return MessagePage(
-            [self._message(item, full=True) for item in page.get("value", [])],
+            [self._message(item, full=not metadata_only) for item in page.get("value", [])],
             page.get("@odata.nextLink", ""),
         )
 

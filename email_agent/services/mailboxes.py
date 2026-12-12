@@ -12,7 +12,7 @@ from email_agent.services.credentials import decrypt_credentials, encrypt_creden
 CURSOR_SALT = "mailbox-pagination-v1"
 
 
-def _token(account_id, owner, force_refresh=False, *, allow_send=False):
+def mailbox_token(account_id, owner, force_refresh=False, *, allow_send=False):
     failure = None
     with transaction.atomic():
         account = MailboxAccount.objects.select_for_update().get(pk=account_id, owner=owner)
@@ -54,12 +54,12 @@ def _token(account_id, owner, force_refresh=False, *, allow_send=False):
 def _read(account, owner, operation, *arguments):
     provider = get_provider(account.provider)
     try:
-        token = _token(account.id, owner)
+        token = mailbox_token(account.id, owner)
         try:
             result = getattr(provider, operation)(token, *arguments)
         except AccessTokenExpired:
             # 只对 401 强制刷新一次；普通网络错误由用户显式重试。
-            token = _token(account.id, owner, force_refresh=True)
+            token = mailbox_token(account.id, owner, force_refresh=True)
             try:
                 result = getattr(provider, operation)(token, *arguments)
             except AccessTokenExpired:
@@ -182,17 +182,31 @@ def read_message(account_id, owner, message_id):
     account = MailboxAccount.objects.get(pk=account_id, owner=owner)
     message = EmailMessage.objects.get(pk=message_id, mailbox=account)
     data = _read(account, owner, "get_message", message.provider_message_id)
+    if data.id != message.provider_message_id:
+        raise MailError("服务商返回的邮件与请求不符。", "invalid_response")
     return _store_messages(account, owner, [data])[0]
 
 
-def read_thread(account_id, owner, message_id, page_size=10, cursor=""):
+def read_thread(
+    account_id, owner, message_id, page_size=10, cursor="", *, folder="all", metadata_only=False
+):
     account = MailboxAccount.objects.get(pk=account_id, owner=owner)
     message = EmailMessage.objects.get(pk=message_id, mailbox=account)
     if not message.provider_thread_id:
         raise MailError("该邮件没有可用的会话标识。", "thread_unavailable")
     if not 1 <= page_size <= 20:
         raise MailError("每页最多读取 20 封会话邮件。", "invalid_query")
-    context = _cursor_context(account, owner, "thread", message.provider_thread_id, page_size)
+    if folder not in {"all", "inbox", "sent"}:
+        raise MailError("无效的邮箱文件夹。", "invalid_query")
+    context = _cursor_context(
+        account,
+        owner,
+        f"thread-meta:{folder}"
+        if metadata_only
+        else ("thread" if folder == "all" else f"thread:{folder}"),
+        message.provider_thread_id,
+        page_size,
+    )
     page = _read(
         account,
         owner,
@@ -200,5 +214,6 @@ def read_thread(account_id, owner, message_id, page_size=10, cursor=""):
         message.provider_thread_id,
         page_size,
         _decode_cursor(cursor, context),
+        *([folder, True] if metadata_only else [folder] if folder != "all" else []),
     )
     return _store_messages(account, owner, page.messages), _encode_cursor(page.next_cursor, context)

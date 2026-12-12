@@ -1,0 +1,1 @@
+"""Single mailbox agent."""

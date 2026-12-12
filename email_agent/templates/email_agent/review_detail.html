@@ -123,7 +123,7 @@
         {% else %}<p>决定已保存，请查看处理进度。</p>{% endif %}
         {% if editable %}<div class="decision-actions"><a class="button-link secondary" href="{% url 'action_review_edit' proposal.id %}">修改后重新审核</a></div>{% endif %}
       {% endif %}
-      {% if show_retry %}<form method="post" action="{% url 'action_review_resume' proposal.id %}" class="decision-actions">{% csrf_token %}<button class="secondary">重试 / 继续处理</button></form>{% endif %}
+      {% if show_retry %}<form method="post" action="{% url 'action_review_resume' proposal.id %}" class="decision-actions">{% csrf_token %}<input type="hidden" name="version" value="{{ proposal.version }}"><input type="hidden" name="run_id" value="{{ proposal.run_id }}"><input type="hidden" name="execution_id" value="{{ execution.id|default:'' }}"><input type="hidden" name="attempts" value="{{ attempts|length }}"><button class="secondary">重试 / 继续处理</button></form>{% endif %}
     </section>
     <p class="muted">每次确认只适用于当前保存的版本。修改内容后，需要再次核对与确认。</p>
   </aside>

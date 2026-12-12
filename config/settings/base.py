@@ -165,3 +165,8 @@ LOGGING = {
         "httpcore": {"level": "WARNING"},
     },
 }
+
+# Enable after the configured provider has passed the local acceptance checks.
+AGENT_COMMANDS_ENABLED = env.bool("AGENT_COMMANDS_ENABLED", default=False)
+AGENT_JSON_PROVIDERS = env.list("AGENT_JSON_PROVIDERS", default=[])
+AGENT_REQUEST_SECONDS = env.int("AGENT_REQUEST_SECONDS", default=90)

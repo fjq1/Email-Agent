@@ -544,6 +544,7 @@ def test_compose_command_conversation_then_explicit_send(
     assert "方便时" in model_api[1][3]["current_draft"]["body"]
     assert model_api[1][3]["conversation"][-1]["instruction"] == "再友好一些。"
     assert "方便时" in model_api[1][3]["conversation"][-1]["draft"]["body"]
+    assert "测试签名" not in str(model_api[1][3]["conversation"])
     assert proposal.content["body"].count("测试签名") == 1
     client.post(
         reverse("action_review_revise", args=[proposal.id]),
@@ -738,3 +739,29 @@ def test_refused_command_shows_only_result_and_cannot_be_edited(
     assert "修改检索条件与本次回复方式" in response.content.decode()
     supported = CommandPlan.objects.exclude(pk=plan.id).get()
     assert client.get(reverse("command_edit", args=[supported.id])).status_code == 200
+
+
+def test_short_pages_preserve_cursor_size(owner, mailbox, model_api, monkeypatch):
+    from email_agent.providers.base import MessageData, MessagePage
+    from email_agent.services import mailboxes
+
+    sizes = []
+
+    def pages(account, user, operation, query, size, cursor):
+        sizes.append(size)
+        return MessagePage(
+            [
+                MessageData(id=f"m{len(sizes)}-{i}", is_read=True)
+                for i in range(7 if not cursor else 10)
+            ],
+            "next",
+        )
+
+    monkeypatch.setattr(mailboxes, "_read", pages)
+    model_api[0].update(action="search", filters={"unread": True})
+    plan = commands.create_command(
+        owner, mailbox=mailbox, instruction="查未读邮件", submission_key=uuid.uuid4()
+    )
+    result = commands.search_plan(plan.pk, owner, 1)
+    assert result.status == "searched" and result.scanned == 30
+    assert sizes == [10] * 4 and result.has_more

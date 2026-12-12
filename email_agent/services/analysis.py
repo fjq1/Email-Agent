@@ -1,30 +1,27 @@
 """邮件分析入口：冻结输入、复用相同分析、保存任务候选及其所有来源。"""
 
-import hashlib
-import json
 import re
 import unicodedata
 from difflib import SequenceMatcher
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from django.db import transaction
+from django.db import connection, transaction
 
 from email_agent.intelligence.models import mail_model_extra_body
-from email_agent.intelligence.understanding import PROMPT_VERSION
+from email_agent.intelligence.understanding import (
+    PROMPT_VERSION,
+    UnderstandingError,
+    understand_mail,
+)
 from email_agent.models import AgentRun, AnalysisResult, EmailMessage, TaskCandidate, TaskSource
 from email_agent.services.audit import record_event
 from email_agent.services.mailboxes import read_message
 from email_agent.services.model_selection import selected_provider
 from email_agent.services.preferences import effective_preferences
-from email_agent.workflows.locking import RunBusyError, RunFailedError
+from email_agent.workflows.locking import RunBusyError, run_lock
 
-
-def fingerprint(value):
-    return hashlib.sha256(
-        json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
+from .content import clean_zone, fingerprint, message_digest
 
 
 def analysis_input_key(message_id, snapshot, provider, config):
@@ -82,6 +79,7 @@ def analyze_message(
     preferences=None,
     processing_options=None,
     provider=None,
+    expected_digest=None,
 ):
     """在事务外调用模型。已有正文可分析缓存，并在结果中保留准确的输入快照。"""
     message = EmailMessage.objects.select_related("mailbox").get(
@@ -91,12 +89,7 @@ def analyze_message(
         preferences if preferences is not None else effective_preferences(owner, message.mailbox)
     )
     zone = timezone_name or preferences.get("timezone_name", {}).get("value") or settings.TIME_ZONE
-    try:
-        ZoneInfo(zone)
-    except (ValueError, ZoneInfoNotFoundError):
-        raise ValidationError(
-            "请使用有效的 IANA 时区，例如 Asia/Shanghai 或 America/New_York。"
-        ) from None
+    zone = clean_zone(zone)
     provider = provider or selected_provider(owner)
     config = settings.MODEL_PROVIDERS.get(provider)
     if not config:
@@ -106,6 +99,8 @@ def analyze_message(
     with transaction.atomic():
         # 锁住当前邮件，串行处理重复提交；锁在模型调用前释放。
         message = EmailMessage.objects.select_for_update().get(pk=message.id, mailbox__owner=owner)
+        if expected_digest and message_digest(message) != expected_digest:
+            raise ValidationError("邮件内容已更新，请重新阅读。")
         snapshot = source_snapshot(
             message, zone, preferences=preferences, processing_options=processing_options
         )
@@ -134,16 +129,69 @@ def analyze_message(
 
 
 def resume_analysis(analysis_id, owner):
-    from email_agent.workflows.mail_processing import advance_analysis
-
-    analysis = AnalysisResult.objects.select_related("run").get(pk=analysis_id, run__owner=owner)
+    if connection.in_atomic_block:
+        raise ValueError("请先提交分析输入。")
+    analysis = AnalysisResult.objects.select_related("run", "message").get(
+        pk=analysis_id, run__owner=owner
+    )
     try:
-        advance_analysis(analysis.id)
+        with run_lock(analysis.run_id):
+            analysis.refresh_from_db()
+            run = analysis.run
+            if run.status == AgentRun.Status.SUCCEEDED:
+                return analysis
+            run.status, run.last_error_code = AgentRun.Status.RUNNING, ""
+            run.save(update_fields=["status", "last_error_code", "updated_at"])
+            try:
+                if not analysis.payload:
+                    config = settings.MODEL_PROVIDERS[analysis.provider]
+                    if (
+                        analysis_input_key(
+                            analysis.message_id, analysis.source_snapshot, analysis.provider, config
+                        )
+                        != analysis.input_key
+                    ):
+                        raise UnderstandingError(
+                            "模型配置或提示词已变化，请新建分析。", "model_changed"
+                        )
+                    analysis.payload, analysis.usage = understand_mail(
+                        analysis.source_snapshot, analysis.provider
+                    )
+                    analysis.save(update_fields=["payload", "usage", "updated_at"])
+                store_candidates(analysis)
+            except Exception as exc:
+                run.last_error_code = (
+                    exc.code if isinstance(exc, UnderstandingError) else type(exc).__name__
+                )
+                analysis.error_message = (
+                    str(exc)[:400]
+                    if isinstance(exc, UnderstandingError)
+                    else "分析未完成，已保存进度，可以重试。"
+                )
+                run.status = AgentRun.Status.FAILED
+            else:
+                analysis.error_message = ""
+                run.status = AgentRun.Status.SUCCEEDED
+                run.result = {"analysis_id": str(analysis.id), "external_action": False}
+            with transaction.atomic():
+                analysis.save(update_fields=["error_message", "updated_at"])
+                run.save(update_fields=["status", "result", "last_error_code", "updated_at"])
+                if run.status == AgentRun.Status.SUCCEEDED:
+                    record_event(
+                        run,
+                        "mail_analysis_completed",
+                        f"analysis-completed:{run.id}",
+                        analysis_id=str(analysis.id),
+                    )
+                else:
+                    record_event(
+                        run,
+                        "mail_analysis_failed",
+                        f"analysis-failed:{run.id}:{run.updated_at.isoformat()}",
+                        error_code=run.last_error_code,
+                    )
     except RunBusyError:
         raise ValidationError("这封邮件正在分析，请稍后刷新结果页面。") from None
-    except RunFailedError:
-        pass
-    analysis.refresh_from_db()
     return analysis
 
 
@@ -151,7 +199,17 @@ def normalized(value):
     return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", value).casefold())
 
 
-def _task_key(analysis, item):
+def _identity(item):
+    person = item.get("owner") or {}
+    email = person.get("email")
+    return (
+        ("address", email.strip().casefold())
+        if email
+        else ("name", normalized(person.get("raw", "")))
+    )
+
+
+def _task_key(analysis, item, *, legacy=False):
     message = analysis.message
     owner = item.get("owner") or {}
     scope = message.provider_thread_id or message.provider_message_id
@@ -170,7 +228,9 @@ def _task_key(analysis, item):
             str(message.mailbox_id),
             scope,
             normalized(item["title"]),
-            normalized(owner.get("email") or owner.get("raw") or ""),
+            normalized(owner.get("email") or owner.get("raw") or "")
+            if legacy
+            else ("v2", _identity(item)),
             occurrence,
         ]
     )
@@ -195,8 +255,14 @@ def store_candidates(analysis):
         for index, item in enumerate(analysis.payload["tasks"]):
             if TaskSource.objects.filter(analysis=analysis, item_index=index).exists():
                 continue
+            key = _task_key(analysis, item)
+            legacy = TaskCandidate.objects.filter(
+                mailbox=analysis.message.mailbox, dedupe_key=_task_key(analysis, item, legacy=True)
+            ).first()
+            if legacy and _identity(legacy.details) == _identity(item):
+                key = legacy.dedupe_key
             candidate, created = TaskCandidate.objects.get_or_create(
-                dedupe_key=_task_key(analysis, item),
+                dedupe_key=key,
                 defaults={
                     "mailbox_id": analysis.message.mailbox_id,
                     "title": item["title"],

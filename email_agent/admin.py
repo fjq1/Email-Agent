@@ -5,6 +5,9 @@ from email_agent.models import (
     ActionExecution,
     ActionProposal,
     AgentRun,
+    AgentTask,
+    AgentTaskAction,
+    AgentToolCall,
     AnalysisResult,
     ApprovalDecision,
     AuditEvent,
@@ -110,3 +113,13 @@ class UserPreferenceAdmin(ReadOnlyAdmin):
 @admin.register(DraftTurn)
 class DraftTurnAdmin(ReadOnlyAdmin):
     list_display = ("proposal", "base_version", "result_version", "status", "created_at")
+
+
+@admin.register(AgentTask)
+class AgentTaskAdmin(ReadOnlyAdmin):
+    list_display = ("id", "run", "mailbox", "provider", "created_at")
+    exclude = ("context",)
+
+
+admin.site.register(AgentToolCall, ReadOnlyAdmin)
+admin.site.register(AgentTaskAction, ReadOnlyAdmin)

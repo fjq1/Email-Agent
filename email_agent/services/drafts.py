@@ -5,62 +5,75 @@ from copy import deepcopy
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.db.models import Q
 
-from email_agent.intelligence.drafting import generate_draft
+from email_agent.intelligence.drafting import generate_draft, unsigned_body
 from email_agent.intelligence.understanding import UnderstandingError
 from email_agent.models import ActionProposal, AgentRun, DraftTurn, MailboxAccount
 from email_agent.providers.base import MailError
-from email_agent.services.analysis import fingerprint
 from email_agent.services.audit import record_event
 from email_agent.services.mailboxes import read_message
 from email_agent.services.model_selection import check_task_model, proposal_model
 from email_agent.services.reviews import (
-    _advance,
-    _new_version,
+    advance_proposal,
     can_edit,
-    message_digest,
-    validate_form,
+    new_version,
 )
 from email_agent.workflows.locking import RunBusyError, run_lock
 
+from .content import checked_content, fingerprint, message_digest
 
-def draft_excerpt(content):
+
+def draft_excerpt(content, signature):
     """近期版本提供短片段供‘上一版’等指代使用，当前完整草稿始终单独传入。"""
+    body = unsigned_body(content.get("body", ""), signature)
     return {
         "to": content.get("to", []),
         "cc": content.get("cc", []),
         "subject": content.get("subject", ""),
-        "body": content.get("body", "")[:2000],
-        "body_truncated": len(content.get("body", "")) > 2000,
+        "body": body[:2000],
+        "body_truncated": len(body) > 2000,
     }
 
 
-def prepare_new_proposal(plan, owner, result):
+def prepare_new_proposal(owner, result, *, draft_id, mailbox_id, instruction, preferences):
     """模型结果已保存到计划后再建审核单；重试只复用同一业务唯一键。"""
     with transaction.atomic():
-        account = MailboxAccount.objects.select_for_update().get(pk=plan.mailbox_id, owner=owner)
-        key = f"compose:{plan.id}"
+        account = MailboxAccount.objects.select_for_update().get(pk=mailbox_id, owner=owner)
+        key = f"compose:{draft_id}"
         proposal = ActionProposal.objects.filter(source_key=key, run__owner=owner).first()
         if proposal is None:
-            source = {"instruction": plan.instruction, "mailbox": account.email_address}
+            if (
+                ActionProposal.objects.filter(
+                    mailbox=account,
+                    kind="send_email",
+                    executions__status__in=["unknown", "executing"],
+                    content__to=result["content"]["to"],
+                )
+                .filter(
+                    Q(content__subject=result["content"]["subject"])
+                    | Q(source_snapshot__instruction=instruction)
+                )
+                .exists()
+            ):
+                raise ValidationError("相同邮件发送结果待核对。")
+            source = {"instruction": instruction, "mailbox": account.email_address}
             proposal = ActionProposal(
                 mailbox=account,
                 kind=ActionProposal.Kind.COMPOSE,
                 source_key=key,
-                preference_snapshot=plan.preference_snapshot,
+                preference_snapshot=preferences,
                 source_snapshot=source,
                 source_digest=fingerprint(source),
                 content=result["content"],
             )
             content = result["content"]
-            proposal.content = validate_form(
+            proposal.content = checked_content(
                 proposal,
                 owner,
                 {
                     **content,
                     "version": 1,
-                    "to": ", ".join(content["to"]),
-                    "cc": ", ".join(content["cc"]),
                 },
             )
             proposal.content_hash = fingerprint(proposal.content)
@@ -76,8 +89,8 @@ def prepare_new_proposal(plan, owner, result):
             )
             DraftTurn.objects.create(
                 proposal=proposal,
-                request_id=plan.id,
-                instruction=plan.instruction,
+                request_id=draft_id,
+                instruction=instruction,
                 base_version=0,
                 result_version=1,
                 status=DraftTurn.Status.SUCCEEDED,
@@ -87,7 +100,7 @@ def prepare_new_proposal(plan, owner, result):
                 model_name=result["model_name"],
                 usage=result["usage"],
             )
-    return _advance(proposal)
+    return advance_proposal(proposal)
 
 
 def revise_draft(proposal_id, owner, *, version, instruction, request_id):
@@ -140,17 +153,20 @@ def revise_draft(proposal_id, owner, *, version, instruction, request_id):
                     source["body_text"] = source.get("body_text", "")[
                         : settings.MAIL_ANALYSIS_MAX_CHARS
                     ]
+                signature = (
+                    proposal.preference_snapshot.get("signature", {}).get("value", "").strip()
+                )
                 conversation = [
                     {
                         "instruction": row.instruction,
                         "summary": row.summary,
                         "version": row.result_version,
-                        "draft": draft_excerpt(row.after),
+                        "draft": draft_excerpt(row.after, signature),
                     }
                     for row in reversed(history)
                 ]
                 if history and history[0].before:
-                    conversation[-1]["previous_draft"] = draft_excerpt(history[0].before)
+                    conversation[-1]["previous_draft"] = draft_excerpt(history[0].before, signature)
                 result = generate_draft(
                     provider=bound_model["provider"],
                     mode="revise",
@@ -179,17 +195,15 @@ def revise_draft(proposal_id, owner, *, version, instruction, request_id):
                     ):
                         raise ValidationError("草稿已在其他页面变化，本轮结果未覆盖当前内容。")
                     content = result["content"]
-                    content = validate_form(
+                    content = checked_content(
                         current,
                         owner,
                         {
                             **content,
                             "version": current.version,
-                            "to": ", ".join(content["to"]),
-                            "cc": ", ".join(content["cc"]),
                         },
                     )
-                    _new_version(current, owner, content, fresh_source)
+                    new_version(current, owner, content, fresh_source)
                     turn.after, turn.result_version = content, current.version
                     turn.summary, turn.usage = result["summary"], result["usage"]
                     turn.provider, turn.model_name = result["provider"], result["model_name"]
@@ -209,4 +223,4 @@ def revise_draft(proposal_id, owner, *, version, instruction, request_id):
                 raise ValidationError(turn.error_message) from None
     except RunBusyError:
         raise ValidationError("此草稿正在处理，请稍后刷新。") from None
-    return _advance(proposal)
+    return advance_proposal(proposal)

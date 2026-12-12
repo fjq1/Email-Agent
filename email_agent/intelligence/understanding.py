@@ -1,14 +1,11 @@
 """以邮件快照为输入调用模型，并将结论逐项绑定到真实原文。"""
 
-import json
-
 from django.core.exceptions import ImproperlyConfigured
 from langchain_core.exceptions import OutputParserException
-from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import ValidationError
 
-from .models import get_chat_model, mail_model_extra_body
 from .schemas import MailUnderstanding
+from .structured import InvalidOutput, invoke
 
 PROMPT_VERSION = "mail-understanding-v3"
 SYSTEM_PROMPT = """你是邮件理解助手。只输出符合给定 JSON Schema 的 JSON 对象。
@@ -134,16 +131,6 @@ def ground_result(result, snapshot):
 
 
 def understand_mail(snapshot, provider):
-    try:
-        model = get_chat_model(provider, extra_body=mail_model_extra_body(provider))
-    except ImproperlyConfigured:
-        raise UnderstandingError(
-            "所选模型尚未正确配置，请检查模型名称、API Key 和接口地址。", "model_not_configured"
-        ) from None
-    # 兼容百炼 JSON Object 模式；Schema 放进系统消息，邮件内容单独作为数据传入。
-    structured = model.with_structured_output(
-        MailUnderstanding, method="json_mode", include_raw=True
-    )
     # 模型只需要有限的风格值；偏好来源 ID 和签名不作为模型指令发送。
     model_input = {key: value for key, value in snapshot.items() if key != "confirmed_preferences"}
     confirmed = snapshot.get("confirmed_preferences", {})
@@ -159,21 +146,18 @@ def understand_mail(snapshot, provider):
             if key in {"reply_language", "reply_tone"} and value
         }
     )
-    messages = [
-        SystemMessage(
-            content=SYSTEM_PROMPT
-            + "\nJSON Schema:\n"
-            + json.dumps(MailUnderstanding.model_json_schema(), ensure_ascii=False)
-        ),
-        HumanMessage(content=json.dumps(model_input, ensure_ascii=False)),
-    ]
-    # 只对格式和证据错误修正一次；网络重试由模型客户端的统一配置控制。
+    usage, feedback = {}, ""
     for attempt in range(2):
         try:
-            response = structured.invoke(messages)
-            if response.get("parsing_error") or response.get("parsed") is None:
-                raise UnderstandingError("模型未返回有效的结构化结果。", "invalid_model_output")
-            payload = ground_result(response["parsed"], snapshot)
+            parsed, _ = invoke(
+                provider,
+                MailUnderstanding,
+                SYSTEM_PROMPT,
+                model_input,
+                usage=usage,
+                feedback=feedback,
+            )
+            payload = ground_result(parsed, snapshot)
             signature = confirmed.get("signature", {}).get("value", "").strip()
             if (
                 signature
@@ -183,29 +167,19 @@ def understand_mail(snapshot, provider):
                 payload["reply_draft"]["body"] = (
                     payload["reply_draft"]["body"].rstrip() + "\n\n" + signature
                 )
-            usage = getattr(response["raw"], "usage_metadata", None) or {}
-            # 用量只保存计数，不保存原始响应、推理过程或模型元数据中的请求内容。
-            return payload, {
-                key: usage.get(key, 0) for key in ("input_tokens", "output_tokens", "total_tokens")
-            }
-        except (UnderstandingError, ValidationError, OutputParserException) as exc:
+            return payload, usage
+        except ImproperlyConfigured:
+            raise UnderstandingError("请检查所选模型配置。", "model_not_configured") from None
+        except (UnderstandingError, ValidationError, OutputParserException, InvalidOutput) as exc:
             if attempt:
                 if isinstance(exc, UnderstandingError):
                     raise
                 raise UnderstandingError(
                     "模型结果格式不正确，请重试或更换支持 JSON 输出的模型。", "invalid_model_output"
                 ) from None
-            messages.append(
-                SystemMessage(
-                    content="上次结果校验失败。"
-                    + (
-                        str(exc)
-                        if isinstance(exc, UnderstandingError)
-                        else "JSON 结构不符合 Schema。"
-                    )
-                    + "请重新输出符合 Schema 的 JSON；quote 必须逐字复制输入，日期 raw 必须出现在对应 quote 中，缺失信息填 null。"
-                )
-            )
+            feedback = (
+                str(exc) if isinstance(exc, UnderstandingError) else "JSON 结构不符合 Schema。"
+            ) + "请重新输出，引用必须逐字来自原文，缺失信息填 null。"
         except Exception:
             raise UnderstandingError(
                 "模型请求失败，请检查连接、额度及模型的 JSON 输出支持后重试。",

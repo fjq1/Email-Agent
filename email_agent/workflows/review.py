@@ -3,6 +3,7 @@
 import logging
 from typing import TypedDict
 
+from django.core.exceptions import ValidationError
 from django.db import connection
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
@@ -70,20 +71,28 @@ def build_review_graph(checkpointer):
     return builder.compile(checkpointer=checkpointer)
 
 
-def advance_review(proposal_id):
+def advance_review(proposal_id, *, expected_run, decision=False, retry=None):
     if connection.in_atomic_block:
         raise ValueError("审核事务提交后才能启动或恢复工作流。")
     proposal = ActionProposal.objects.select_related("run").get(pk=proposal_id)
     run = proposal.run
     with run_lock(run.id):
         proposal.refresh_from_db()
-        if proposal.run_id != run.id:
-            return
+        if proposal.run_id != run.id or run.id != expected_run:
+            raise ValidationError("审核单已变更，请刷新。")
         run.refresh_from_db()
         if run.status in {AgentRun.Status.SUCCEEDED, AgentRun.Status.REJECTED}:
             return
         execution = proposal.executions.filter(version=proposal.version).first()
         if execution and execution.status == ActionExecution.Status.UNKNOWN:
+            return
+        if retry is not None:
+            actual = (
+                (str(execution.id), str(execution.attempts.count())) if execution else ("", "0")
+            )
+            if actual != retry or (execution and execution.approval.run_id != run.id):
+                raise ValidationError("执行记录已变化，请刷新后再试。")
+        elif execution or (not decision and proposal.review_state != "pending"):
             return
         run.status, run.last_error_code = AgentRun.Status.RUNNING, ""
         run.save(update_fields=["status", "last_error_code", "updated_at"])

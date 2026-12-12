@@ -9,13 +9,12 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils import timezone
 
-from email_agent.command_forms import CommandSpecForm, clean_zone
 from email_agent.intelligence.commands import CommandSpec, parse_command
 from email_agent.intelligence.drafting import generate_draft
 from email_agent.intelligence.understanding import UnderstandingError
 from email_agent.models import (
-    ActionExecution,
     AgentRun,
+    AgentTask,
     CommandAction,
     CommandItem,
     CommandPlan,
@@ -29,12 +28,14 @@ from email_agent.services.drafts import prepare_new_proposal
 from email_agent.services.mailboxes import read_message, search_messages
 from email_agent.services.model_selection import check_task_model, selected_provider
 from email_agent.services.preferences import effective_preferences, save_preference
-from email_agent.services.reviews import check_approvable, decide_proposal, prepare_proposal
+from email_agent.services.reviews import prepare_proposal
 from email_agent.services.search import build_query, matches_metadata
 from email_agent.workflows.locking import RunBusyError, run_lock
 
+from .batches import CHUNK_SIZE, dispatch_batch, freeze_batch, selected_rows
+from .content import clean_zone
+
 SCAN_LIMIT = 30
-CHUNK_SIZE = 2
 
 
 def reject_plan(plan):
@@ -83,6 +84,8 @@ def create_command(owner, *, mailbox, instruction, timezone_name="", submission_
         raise ValidationError("请填写最多2000字的指令。")
     with transaction.atomic():
         get_user_model().objects.select_for_update().get(pk=owner.pk)
+        if AgentTask.objects.filter(submission_key=submission_key).exists():
+            raise ValidationError("提交标识已被使用，请刷新。")
         plan = (
             CommandPlan.objects.filter(submission_key=submission_key).select_related("run").first()
         )
@@ -141,7 +144,14 @@ def compose_plan(plan_id, owner, version):
                     options=plan.spec["options"],
                 )
                 plan.save(update_fields=["draft_result", "updated_at"])
-            proposal = prepare_new_proposal(plan, owner, plan.draft_result)
+            proposal = prepare_new_proposal(
+                owner,
+                plan.draft_result,
+                draft_id=plan.pk,
+                mailbox_id=plan.mailbox_id,
+                instruction=plan.instruction,
+                preferences=plan.preference_snapshot,
+            )
             CommandAction.objects.get_or_create(
                 plan=plan,
                 proposal=proposal,
@@ -201,19 +211,14 @@ def plan_initial(plan):
 
 
 def save_plan(plan_id, owner, data):
-    with locked_plan(plan_id, owner) as plan:
+    with locked_plan(plan_id, owner) as plan, transaction.atomic():
         if plan.spec.get("action") == "compose_email":
             raise ValidationError("新邮件请在草稿审核页手动或通过对话修改。")
         if plan.selection_locked_at or plan.approved_manifest:
             raise ValidationError("已开始分析的范围不能修改；请新建指令。")
-        form = CommandSpecForm(data)
-        if not form.is_valid():
-            raise ValidationError(
-                [str(error) for errors in form.errors.values() for error in errors]
-            )
-        if form.cleaned_data["version"] != plan.version:
-            raise ValidationError("计划版本已变化，请刷新页面。")
-        plan.spec, plan.timezone_name = form.spec(plan.spec), form.cleaned_data["timezone_name"]
+        require_version(plan, data.get("version"))
+        plan.spec = CommandSpec.model_validate(data["spec"]).model_dump(mode="json")
+        plan.timezone_name = clean_zone(data["timezone_name"])
         plan.native_query = build_query(
             plan.mailbox.provider, plan.spec["filters"], plan.timezone_name
         )
@@ -251,7 +256,7 @@ def search_plan(plan_id, owner, version):
                     plan.mailbox_id,
                     owner,
                     query=query,
-                    page_size=min(10, SCAN_LIMIT - plan.scanned),
+                    page_size=10,
                     cursor=cursor,
                     folder=plan.spec["filters"]["folder"],
                 )
@@ -261,7 +266,7 @@ def search_plan(plan_id, owner, version):
                     if matches_metadata(email, plan.spec["filters"], plan.timezone_name):
                         _, created = CommandItem.objects.get_or_create(plan=plan, message=email)
                         found += int(created)
-                    if found >= plan.spec["limit"]:
+                    if found >= plan.spec["limit"] or plan.scanned >= SCAN_LIMIT:
                         plan.has_more = bool(next_cursor or index + 1 < len(emails))
                         break
                 if found >= plan.spec["limit"] or not next_cursor:
@@ -284,17 +289,6 @@ def search_plan(plan_id, owner, version):
     return plan
 
 
-def selected_rows(queryset, ids):
-    try:
-        keys = {int(value) for value in ids}
-    except (ValueError, TypeError):
-        raise ValidationError("选择的项目无效。") from None
-    rows = list(queryset.filter(pk__in=keys))
-    if not keys or len(rows) != len(keys):
-        raise ValidationError("请选择本计划中有效的项目。")
-    return rows
-
-
 def process_plan(plan_id, owner, version, item_ids=(), *, retry_failed=False):
     with locked_plan(plan_id, owner) as plan:
         require_version(plan, version)
@@ -306,18 +300,19 @@ def process_plan(plan_id, owner, version, item_ids=(), *, retry_failed=False):
             raise ValidationError("请先检索，并选择摘要、提取待办或生成回复。")
         if plan.approved_manifest:
             raise ValidationError("本计划已确认动作，分析结果不能再更换。")
-        if not plan.selection_locked_at:
-            rows = selected_rows(plan.items.all(), item_ids)
-            plan.items.exclude(pk__in=[item.pk for item in rows]).update(
-                status=CommandItem.Status.SKIPPED
-            )
-            plan.items.filter(pk__in=[item.pk for item in rows]).update(selected=True)
-            plan.selection_locked_at = timezone.now()
-        if retry_failed:
-            plan.items.filter(selected=True, status="failed").update(
-                status="found", error_message=""
-            )
-        set_status(plan, CommandPlan.Status.PROCESSING)
+        with transaction.atomic():
+            if not plan.selection_locked_at:
+                rows = selected_rows(plan.items.all(), item_ids)
+                plan.items.exclude(pk__in=[item.pk for item in rows]).update(
+                    status=CommandItem.Status.SKIPPED
+                )
+                plan.items.filter(pk__in=[item.pk for item in rows]).update(selected=True)
+                plan.selection_locked_at = timezone.now()
+            if retry_failed:
+                plan.items.filter(selected=True, status="failed").update(
+                    status="found", error_message=""
+                )
+            set_status(plan, CommandPlan.Status.PROCESSING)
         for item in plan.items.filter(selected=True, status="found").select_related("message")[
             :CHUNK_SIZE
         ]:
@@ -330,7 +325,11 @@ def process_plan(plan_id, owner, version, item_ids=(), *, retry_failed=False):
                     provider=plan.provider,
                     timezone_name=plan.timezone_name,
                     preferences=plan.preference_snapshot,
-                    processing_options={**plan.spec["options"], "action": plan.spec["action"]},
+                    processing_options={
+                        **plan.spec["options"],
+                        "action": plan.spec["action"],
+                        "instruction": plan.instruction,
+                    },
                 )
                 item.analysis = analysis
                 if analysis.run.status != AgentRun.Status.SUCCEEDED:
@@ -394,31 +393,7 @@ def confirm_batch(plan_id, owner, version, action_ids=()):
         if not plan.approved_manifest:
             if plan.items.filter(selected=True, status="found").exists():
                 raise ValidationError("请先完成当前所选邮件的分析。")
-            rows = selected_rows(
-                plan.actions.select_related(
-                    "proposal__run", "proposal__analysis__message__mailbox"
-                ),
-                action_ids,
-            )
-            manifest = []
-            # 在执行第一项前检查所有选择，避免最后才发现某项没有授权或已被编辑。
-            for item in rows:
-                proposal = item.proposal
-                if (
-                    proposal.version != item.proposal_version
-                    or proposal.content_hash != item.content_hash
-                    or proposal.review_state != "pending"
-                ):
-                    raise ValidationError("有审核内容已更新或不再待审核，请更新批量预览再选择。")
-                check_approvable(proposal, owner)
-                manifest.append(
-                    {
-                        "action_id": item.pk,
-                        "proposal_id": str(proposal.id),
-                        "version": item.proposal_version,
-                        "content_hash": item.content_hash,
-                    }
-                )
+            manifest = freeze_batch(plan, owner, action_ids)
             with transaction.atomic():
                 plan.approved_manifest = manifest
                 plan.version += 1
@@ -430,41 +405,9 @@ def confirm_batch(plan_id, owner, version, action_ids=()):
                     actor_id=owner.pk,
                     manifest=manifest,
                 )
-        _dispatch(plan, owner)
+        dispatch_batch(plan, owner)
+        reconcile_status(plan)
     return plan
-
-
-def _dispatch(plan, owner):
-    remaining = [
-        entry
-        for entry in plan.approved_manifest
-        if not plan.actions.get(pk=entry["action_id"]).dispatched_at
-    ]
-    for entry in remaining[:CHUNK_SIZE]:
-        item = plan.actions.select_related("proposal").get(pk=entry["action_id"])
-        try:
-            if (
-                item.proposal.version != entry["version"]
-                or item.proposal.content_hash != entry["content_hash"]
-            ):
-                raise ValidationError("内容已变化，本项未执行，请单独审核新版本。")
-            proposal = decide_proposal(item.proposal_id, owner, entry["version"], "approve")
-            execution = proposal.executions.filter(version=entry["version"]).first()
-            if execution is None or execution.status not in {
-                ActionExecution.Status.SUCCEEDED,
-                ActionExecution.Status.ACCEPTED,
-            }:
-                raise ValidationError(
-                    execution.error_message
-                    if execution
-                    else "尚未取得执行结果，请查看单项审核记录。"
-                )
-        except Exception as exc:
-            item.error_message = safe_error(exc)
-        item.dispatched_at = timezone.now()
-        item.save(update_fields=["error_message", "dispatched_at"])
-    # 其他入口可能已完成这些动作，或已手动重试成功；汇总时以账本为准。
-    reconcile_status(plan)
 
 
 def confirm_suggestion(plan_id, owner, version, index, expected_version):

@@ -1,13 +1,12 @@
 """邮件检索、分析与人工审核的输入校验，服务端统一验证地址、日期和版本。"""
 
 import uuid
-from email.utils import getaddresses
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django import forms
-from django.core.validators import validate_email
 
 from email_agent.models import TaskItem
+
+from .services.content import addresses, clean_zone
 
 
 class MailSearchForm(forms.Form):
@@ -36,14 +35,7 @@ class MailAnalysisForm(forms.Form):
     )
 
     def clean_timezone_name(self):
-        value = self.cleaned_data["timezone_name"]
-        try:
-            ZoneInfo(value)
-        except (ValueError, ZoneInfoNotFoundError):
-            raise forms.ValidationError(
-                "请填写有效时区，例如 Asia/Shanghai 或 America/New_York。"
-            ) from None
-        return value
+        return clean_zone(self.cleaned_data["timezone_name"])
 
 
 class VersionedForm(forms.Form):
@@ -73,18 +65,7 @@ class ReplyContentForm(VersionedForm):
     subject = forms.CharField(label="主题", max_length=998)
     body = forms.CharField(label="回复正文", max_length=20000, widget=forms.Textarea)
 
-    @staticmethod
-    def addresses(value):
-        if any(char in value for char in "\r\n\x00"):
-            raise forms.ValidationError("邮箱地址中不能包含换行。")
-        result = []
-        for _, address in getaddresses([value]):
-            validate_email(address)
-            if address not in result:
-                result.append(address)
-        if len(result) > 20:
-            raise forms.ValidationError("单次回复最多 20 个收件人或抄送。")
-        return result
+    addresses = staticmethod(addresses)
 
     def clean_to(self):
         value = self.addresses(self.cleaned_data["to"])

@@ -28,8 +28,42 @@ def status_tone(value):
         return "success"
     if value in {"failed", "reconnect_required"}:
         return "danger"
-    if value in {"pending", "waiting_review", "preview", "ready", "unknown", "partial", "blocked"}:
+    if value in {
+        "pending",
+        "waiting_input",
+        "paused",
+        "waiting_review",
+        "preview",
+        "ready",
+        "unknown",
+        "partial",
+        "blocked",
+    }:
         return "warning"
     if value in {"approved", "running", "processing", "dispatching"}:
         return "info"
     return "neutral"
+
+
+@register.filter
+def agent_tool_label(name):
+    return {
+        "search_emails": "检索邮件",
+        "read_email": "阅读正文",
+        "read_thread": "阅读会话",
+        "analyze_email": "分析邮件",
+        "list_tasks": "查询待办",
+        "propose_reply": "起草回复",
+        "propose_email": "起草新邮件",
+        "propose_task": "准备待办建议",
+    }.get(name, "未授权操作")
+
+
+@register.filter
+def agent_call_label(status):
+    return {
+        "running": "尚未完成",
+        "succeeded": "已完成",
+        "failed": "未完成",
+        "denied": "已拒绝",
+    }.get(status, status)

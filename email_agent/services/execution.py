@@ -14,8 +14,9 @@ from email_agent.providers import get_provider
 from email_agent.providers.base import MailError, SendOutcomeUnknown
 from email_agent.services.analysis import fingerprint
 from email_agent.services.audit import record_event
-from email_agent.services.mailboxes import _token, read_message
-from email_agent.services.reviews import message_digest, validate_form
+from email_agent.services.mailboxes import mailbox_token, read_message
+
+from .content import checked_content, message_digest
 
 
 def _finish(execution, attempt, status, *, result=None, error=None):
@@ -96,9 +97,8 @@ def execute_approved(proposal, decision_id):
     try:
         # 不依赖 Web 层已经做过的校验，恢复或命令调用也必须满足同样约束。
         data = {**content, "version": proposal.version}
-        if proposal.is_email:
-            data.update(to=", ".join(content["to"]), cc=", ".join(content["cc"]))
-        validate_form(proposal, owner, data)
+        if checked_content(proposal, owner, data) != content:
+            raise MailError("批准内容与当前有效内容不一致。", "invalid_approval")
         if proposal.kind == ActionProposal.Kind.TASK:
             with transaction.atomic():
                 values = {
@@ -142,7 +142,7 @@ def execute_approved(proposal, decision_id):
                 )
         if content["from"] != account.email_address:
             raise MailError("发件账户信息已变化，请重新编辑并审核。", "sender_changed")
-        token = _token(
+        token = mailbox_token(
             account.id,
             owner,
             force_refresh=execution.last_error_code == "access_token_expired",

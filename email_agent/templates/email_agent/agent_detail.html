@@ -1,0 +1,67 @@
+{% extends "email_agent/base.html" %}
+{% load presentation %}
+{% block title %}处理结果 · 邮件助理{% endblock %}
+{% block content %}
+<div class="breadcrumb"><a href="{% url 'commands' %}">指令处理</a><span>/</span><span>任务详情</span></div>
+<div class="page-heading"><div><p class="eyebrow">EMAIL AGENT</p><h1>处理结果</h1><p>{{ task.mailbox.email_address }} · {{ task.provider|provider_label }} · {{ task.model_name }} · {{ task.timezone_name }}</p></div>
+<span class="status-badge" data-tone="{{ run.status|status_tone }}">{{ run.get_status_display }}</span></div>
+<section>
+<blockquote>{{ task.instruction }}</blockquote>
+{% for input in task.inputs %}{% if input.answer %}<p>{{ input.question }}</p><blockquote>{{ input.answer }}</blockquote>{% elif input.kind == "scope" %}<p>调整检索范围 · {{ input.allow|yesno:"已同意,已拒绝" }}</p>{% endif %}{% endfor %}
+{% if task.result.answer %}<pre class="mail-body">{{ task.result.answer }}</pre>{% endif %}
+{% for issue in task.result.uncertainties %}<p class="warning">{{ issue }}</p>{% endfor %}
+{% for source in task.result.sources %}
+<article class="mail-card"><a href="{% url 'mailbox_message' task.mailbox_id source.message_id %}">{{ source.ref }} · {{ source.subject|default:"无主题" }}</a><blockquote>{{ source.quote }}</blockquote></article>
+{% endfor %}
+{% if run.status == 'cancelled' %}<p class="notice">已停止后续处理。之前的操作和审核记录仍保留。</p>{% endif %}
+{% if run.status == 'waiting_input' %}
+<h2>{{ task.result.waiting.question }}</h2>
+<form method="post" action="{% url 'agent_act' task.id 'respond' %}">{% csrf_token %}<input type="hidden" name="version" value="{{ task.version }}">
+{% if task.result.waiting.kind == 'scope' %}
+{% with f=task.result.waiting.filters %}<p>请求范围 · {% if f.folder == "inbox" %}收件箱{% elif f.folder == "sent" %}已发送{% else %}全部邮件{% endif %} · {{ f.date_from|default:"不限" }} 至 {{ f.date_to|default:"不限" }} · 发件人 {{ f.sender|default:"不限" }} · 收件人 {{ f.recipient|default:"不限" }} · 主题 {{ f.subject|default:"不限" }} · {{ f.unread|yesno:"仅未读,仅已读,不限" }}</p>{% endwith %}
+<button name="allow" value="yes">同意本次范围</button> <button class="secondary" name="allow" value="no">保留原范围</button>
+{% else %}<label for="answer">补充信息</label><textarea id="answer" name="answer" required maxlength="2000"></textarea><button>提交并继续</button>{% endif %}
+</form>
+{% elif run.status == 'failed' %}
+<p class="warning">任务未完成（{{ run.last_error_code }}）。请检查邮箱授权和模型配置。重试此任务不会重试发送。</p>
+<form method="post" action="{% url 'agent_act' task.id 'retry' %}">{% csrf_token %}<input type="hidden" name="version" value="{{ task.version }}"><button>重试任务</button></form>
+{% elif can_cancel %}
+<form method="post" action="{% url 'agent_act' task.id 'continue' %}">{% csrf_token %}<input type="hidden" name="version" value="{{ task.version }}"><button>继续处理</button></form>
+{% endif %}
+{% if can_cancel %}<form method="post" action="{% url 'agent_act' task.id 'cancel' %}">{% csrf_token %}<input type="hidden" name="version" value="{{ task.version }}"><button class="secondary">停止后续处理</button></form>{% endif %}
+</section>
+<section>
+<h2>处理范围</h2>
+{% with f=task.scope.filters %}{% if f %}<p>{% if f.folder == "inbox" %}收件箱{% elif f.folder == "sent" %}已发送{% else %}全部邮件{% endif %} · {{ f.date_from|default:"不限" }} 至 {{ f.date_to|default:"不限" }} · 发件人 {{ f.sender|default:"不限" }} · 收件人 {{ f.recipient|default:"不限" }} · 主题 {{ f.subject|default:"不限" }} · {{ f.unread|yesno:"仅未读,仅已读,不限" }}</p>{% endif %}{% endwith %}
+<p>已扫描 {{ task.usage.scanned|default:0 }} 项，已阅读 {{ task.usage.read|default:0 }} 封。检索结果有数量限制，可能还有其他相关邮件。</p>
+{% for msg in found %}<p><a href="{% url 'mailbox_message' task.mailbox_id msg.id %}">{{ msg.subject|default:"无主题" }}</a> · {{ msg.received_at|date:"Y-m-d H:i" }}</p>{% endfor %}
+{% for name,id in analyses %}<a href="{% url 'mail_analysis' id %}">{{ name }} · 查看分析与证据</a> {% endfor %}
+<details><summary>处理记录 · {{ task.usage.tools|default:0 }} 次工具调用</summary>
+<p>模型请求 {{ task.usage.models|default:0 }} 次 · 已记录 {{ task.usage.total_tokens|default:0 }} tokens{% if task.usage.incomplete %}（统计不完整）{% endif %}</p>
+{% for call in calls %}<p>{{ call.created_at|date:"H:i:s" }} · {{ call.tool|agent_tool_label }} · {{ call.status|agent_call_label }}</p>{% endfor %}</details>
+</section>
+{% if links %}
+<section><h2>处理建议</h2><p class="notice">任务完成后仍需审核。仅执行你明确选中并确认的版本。</p>
+<form method="post" action="{% url 'agent_act' task.id 'approve' %}">{% csrf_token %}<input type="hidden" name="version" value="{{ task.version }}">
+{% for row in links %}{% with p=row.proposal %}
+<article class="mail-card">
+<h3><a href="{% url 'action_review' p.id %}">{{ p.get_kind_display }} · 第 {{ p.version }} 版</a> · {{ p.review_state|review_label }}</h3>
+{% if row.reused %}<p class="warning">保留了已有建议和人工修改，请核对。</p>{% endif %}
+{% if row.stale %}<p class="warning">内容已更新，旧版本的确认不会应用到新版本。</p>{% endif %}
+{% if p.is_email %}<p>发件人 {{ p.content.from }} · 收件人 {{ p.content.to|join:"，" }} · 抄送 {{ p.content.cc|join:"，"|default:"无" }}</p><h4>{{ p.content.subject }}</h4><pre class="mail-body">{{ p.content.body }}</pre>
+{% else %}{% include "email_agent/task_content.html" with content=p.content dependencies=row.dependencies %}{% endif %}
+{% if row.execution %}<p>第 {{ row.version }} 版 · {{ row.execution.get_status_display }} {{ row.execution.error_message }}</p>{% elif row.error_message %}<p class="warning">{{ row.error_message }}</p>{% endif %}
+{% if row.selectable and finished %}<label><input type="checkbox" name="action_ids" value="{{ row.pk }}"> 选择执行此版本</label>{% endif %}
+</article>{% endwith %}{% endfor %}
+{% if can_approve and finished %}<button>确认并执行所选版本</button>{% endif %}</form>
+{% if finished and not task.approved_manifest %}<form method="post" action="{% url 'agent_act' task.id 'refresh' %}">{% csrf_token %}<input type="hidden" name="version" value="{{ task.version }}"><button class="secondary">更新审核预览版本</button></form>{% endif %}
+{% if pending %}<form method="post" action="{% url 'agent_act' task.id 'execute' %}">{% csrf_token %}<input type="hidden" name="version" value="{{ task.version }}"><button>继续执行已确认的动作</button>
+<button class="secondary" formaction="{% url 'agent_act' task.id 'stop_batch' %}">停止剩余批次</button></form>{% endif %}
+</section>
+{% endif %}
+{% if finished %}{% for item in suggestions %}
+<section><h2>{{ item.label }} · {{ item.display_value }}</h2><blockquote>{{ item.evidence }}</blockquote>
+{% if item.confirmed %}<p>已确认保存。</p>{% else %}
+<form method="post" action="{% url 'agent_act' task.id 'preference' %}">{% csrf_token %}<input type="hidden" name="version" value="{{ task.version }}"><input type="hidden" name="index" value="{{ item.index }}"><input type="hidden" name="expected_version" value="{{ item.version }}"><button>确认保存此邮箱偏好</button></form>{% endif %}</section>
+{% endfor %}{% endif %}
+{% endblock %}

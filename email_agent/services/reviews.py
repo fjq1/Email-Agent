@@ -3,7 +3,6 @@
 from django.core.exceptions import ValidationError
 from django.db import transaction
 
-from email_agent.forms import ReplyContentForm, TaskContentForm
 from email_agent.models import (
     ActionExecution,
     ActionProposal,
@@ -13,61 +12,20 @@ from email_agent.models import (
     TaskCandidate,
     TaskItem,
 )
-from email_agent.services.analysis import fingerprint, source_snapshot
+from email_agent.services.analysis import source_snapshot
 from email_agent.services.audit import record_event
 from email_agent.services.mailboxes import read_message
 from email_agent.workflows.locking import RunBusyError, run_lock
 
-
-def message_digest(message):
-    """只比较影响发送的邮件数据；缓存抓取时间变化不会使审核失效。"""
-    return fingerprint(review_snapshot(message))
+from .content import checked_content, fingerprint, message_digest, review_snapshot
 
 
-def review_snapshot(message):
-    return {
-        key: getattr(message, key)
-        for key in (
-            "subject",
-            "sender",
-            "to_recipients",
-            "cc_recipients",
-            "reply_to",
-            "references",
-            "internet_message_id",
-            "body_text",
-            "body_truncated",
-        )
-    }
-
-
-def form_for(proposal, owner, data=None):
-    initial = {**proposal.content, "version": proposal.version}
-    if proposal.is_email:
-        initial["to"] = ", ".join(initial.get("to", []))
-        initial["cc"] = ", ".join(initial.get("cc", []))
-        return ReplyContentForm(data, initial=initial)
-    return TaskContentForm(data, initial=initial, owner=owner)
-
-
-def validate_form(proposal, owner, data):
-    form = form_for(proposal, owner, data)
-    if not form.is_valid():
-        raise ValidationError([str(error) for errors in form.errors.values() for error in errors])
-    if form.cleaned_data["version"] != proposal.version:
-        raise ValidationError("这份内容已被更新，请刷新页面后重新查看。")
-    content = form.content()
-    if proposal.is_email:
-        content["from"] = proposal.mailbox.email_address
-    return content
-
-
-def _advance(proposal):
+def advance_proposal(proposal, *, decision=False, retry=None):
     from email_agent.services.command_status import sync_proposal_plans
     from email_agent.workflows.review import advance_review
 
     try:
-        advance_review(proposal.id)
+        advance_review(proposal.id, expected_run=proposal.run_id, decision=decision, retry=retry)
     except RunBusyError:
         raise ValidationError("该审核单正在处理，请稍后刷新。") from None
     proposal.refresh_from_db()
@@ -75,7 +33,7 @@ def _advance(proposal):
     return proposal
 
 
-def prepare_proposal(analysis_id, owner, *, candidate_id=None):
+def prepare_proposal(analysis_id, owner, *, candidate_id=None, agent_task=None):
     analysis = AnalysisResult.objects.select_related("run", "message__mailbox").get(
         pk=analysis_id, run__owner=owner
     )
@@ -110,11 +68,17 @@ def prepare_proposal(analysis_id, owner, *, candidate_id=None):
         draft = analysis.payload.get("reply_draft")
         if not draft:
             raise ValidationError("这封邮件没有可用回复草稿。")
-        existing = ActionProposal.objects.filter(
-            source_key=f"reply:{analysis.message_id}", run__owner=owner
-        ).first()
+        reply_key = f"reply:{analysis.message_id}"
+        if agent_task:
+            if (
+                agent_task.run.owner_id != owner.pk
+                or agent_task.mailbox_id != analysis.message.mailbox_id
+            ):
+                raise ValidationError("任务来源不符。")
+            reply_key = f"{reply_key}:{agent_task.pk}"
+        existing = ActionProposal.objects.filter(source_key=reply_key, run__owner=owner).first()
         if existing:
-            return _advance(existing)
+            return existing
         # 审核单创建时先刷新原文和 Reply-To，不从模型输出推测收件地址。
         message = read_message(analysis.message.mailbox_id, owner, analysis.message_id)
         # API 的 Date 可能保留 +08:00，数据库统一为 UTC；比较前统一从数据库读取。
@@ -148,7 +112,7 @@ def prepare_proposal(analysis_id, owner, *, candidate_id=None):
         }
         kind, key, digest = (
             ActionProposal.Kind.REPLY,
-            f"reply:{message.id}",
+            reply_key,
             message_digest(message),
         )
         snapshot = review_snapshot(message)
@@ -158,6 +122,13 @@ def prepare_proposal(analysis_id, owner, *, candidate_id=None):
             TaskCandidate.objects.select_for_update().get(pk=candidate.id)
         else:
             type(analysis.message).objects.select_for_update().get(pk=analysis.message_id)
+            related = ActionProposal.objects.filter(
+                analysis__message_id=analysis.message_id, kind="send_reply", run__owner=owner
+            )
+            if related.filter(executions__status__in=["executing", "unknown"]).exists():
+                raise ValidationError("同一来源的发送结果待核对，不能另建回复。")
+            if pending := related.filter(review_state="pending").first():
+                return pending
         proposal = ActionProposal.objects.filter(source_key=key).first()
         if proposal is None:
             run = AgentRun.objects.create(owner=owner, kind="action_review")
@@ -181,7 +152,7 @@ def prepare_proposal(analysis_id, owner, *, candidate_id=None):
                 proposal_id=str(proposal.id),
                 version=1,
             )
-    return _advance(proposal)
+    return advance_proposal(proposal)
 
 
 def execution_for(proposal):
@@ -207,7 +178,7 @@ def can_restart(proposal):
     )
 
 
-def _new_version(proposal, owner, content, source=None, *, reopened=False):
+def new_version(proposal, owner, content, source=None, *, reopened=False):
     """在调用方的事务和运行锁内创建新版本，编辑与重新处理共用同一套历史保存规则。"""
     old_run = proposal.run
     run = AgentRun.objects.create(owner=owner, kind="action_review")
@@ -254,10 +225,10 @@ def restart_proposal(proposal_id, owner, version):
                 raise ValidationError("审核单版本已变化，请刷新后重新查看。")
             if not can_restart(proposal):
                 raise ValidationError("此建议当前不能重新处理，请查看最新状态。")
-            _new_version(proposal, owner, dict(proposal.content), source, reopened=True)
+            new_version(proposal, owner, dict(proposal.content), source, reopened=True)
     except RunBusyError:
         raise ValidationError("该审核单正在处理，请稍后再试。") from None
-    return _advance(proposal)
+    return advance_proposal(proposal)
 
 
 def check_approvable(proposal, owner):
@@ -268,7 +239,6 @@ def check_approvable(proposal, owner):
         raise ValidationError("保存内容的摘要不符，请重新保存后审核。")
     initial = dict(proposal.content, version=proposal.version)
     if proposal.is_email:
-        initial.update(to=", ".join(initial["to"]), cc=", ".join(initial["cc"]))
         if "【待确认" in initial["body"] or "【待确认" in initial["subject"]:
             raise ValidationError("草稿仍包含【待确认】占位内容，请修改后再发送。")
         account = proposal.mailbox
@@ -276,7 +246,8 @@ def check_approvable(proposal, owner):
             raise ValidationError("发件账户不属于当前用户。")
         if not account.can_send or account.status != "connected":
             raise ValidationError("请先为该邮箱启用发送权限，再确认发送。")
-    validate_form(proposal, owner, initial)
+    if checked_content(proposal, owner, initial) != proposal.content:
+        raise ValidationError("建议内容需要重新保存，请核对后再确认。")
 
 
 def save_proposal(proposal_id, owner, data):
@@ -299,11 +270,11 @@ def save_proposal(proposal_id, owner, data):
                 raise ValidationError("审核单已更新，请刷新页面。")
             if not can_edit(proposal):
                 raise ValidationError("该动作已经确认、执行或结果待核对，不能直接修改。")
-            content = validate_form(proposal, owner, data)
-            _new_version(proposal, owner, content, source)
+            content = checked_content(proposal, owner, data)
+            new_version(proposal, owner, content, source)
     except RunBusyError:
         raise ValidationError("该审核单正在处理，请稍后再修改。") from None
-    return _advance(proposal)
+    return advance_proposal(proposal)
 
 
 def decide_proposal(proposal_id, owner, version, decision):
@@ -335,6 +306,7 @@ def decide_proposal(proposal_id, owner, version, decision):
             if previous:
                 if previous.decision != state:
                     raise ValidationError("当前版本已有决定；已结束的建议请先点击‘重新处理’。")
+                return proposal
             else:
                 if proposal.review_state != ActionProposal.ReviewState.PENDING:
                     raise ValidationError("该版本不在待审核状态。")
@@ -366,12 +338,14 @@ def decide_proposal(proposal_id, owner, version, decision):
                 )
     except RunBusyError:
         raise ValidationError("该动作正在处理，请稍后刷新结果。") from None
-    return _advance(proposal)
+    return advance_proposal(proposal, decision=True)
 
 
-def resume_proposal(proposal_id, owner):
+def resume_proposal(proposal_id, owner, *, version, run_id, execution_id, attempts):
     proposal = ActionProposal.objects.select_related("run").get(pk=proposal_id, run__owner=owner)
-    return _advance(proposal)
+    if str(proposal.version) != str(version) or str(proposal.run_id) != str(run_id):
+        raise ValidationError("审核版本已变化，请刷新页面。")
+    return advance_proposal(proposal, retry=(str(execution_id), str(attempts)))
 
 
 def update_task_status(task_id, owner, version, status):

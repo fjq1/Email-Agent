@@ -9,7 +9,7 @@ from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
-from email_agent.forms import DraftRevisionForm
+from email_agent.forms import DraftRevisionForm, ReplyContentForm, TaskContentForm
 from email_agent.models import (
     ActionExecution,
     ActionProposal,
@@ -26,13 +26,21 @@ from email_agent.services.reviews import (
     can_restart,
     decide_proposal,
     execution_for,
-    form_for,
     prepare_proposal,
     restart_proposal,
     resume_proposal,
     save_proposal,
     update_task_status,
 )
+
+
+def form_for(proposal, owner, data=None):
+    initial = {**proposal.content, "version": proposal.version}
+    if proposal.is_email:
+        for field in ("to", "cc"):
+            initial[field] = ", ".join(initial.get(field, []))
+        return ReplyContentForm(data, initial=initial)
+    return TaskContentForm(data, initial=initial, owner=owner)
 
 
 def owned_proposal(request, proposal_id):
@@ -88,7 +96,10 @@ def review_list(request):
 def detail(request, proposal_id):
     proposal = owned_proposal(request, proposal_id)
     execution = execution_for(proposal)
-    retryable = execution is None or execution.status == ActionExecution.Status.FAILED
+    retryable = execution is None or execution.status in {
+        ActionExecution.Status.FAILED,
+        ActionExecution.Status.EXECUTING,
+    }
     return render(
         request,
         "email_agent/review_detail.html",
@@ -108,7 +119,16 @@ def detail(request, proposal_id):
             else [],
             "show_retry": retryable
             and proposal.run.status
-            in {AgentRun.Status.FAILED, AgentRun.Status.RUNNING, AgentRun.Status.PENDING},
+            in {
+                AgentRun.Status.FAILED,
+                AgentRun.Status.RUNNING,
+                AgentRun.Status.PENDING,
+                AgentRun.Status.WAITING_REVIEW,
+            }
+            and (
+                proposal.review_state != "pending"
+                or proposal.run.status != AgentRun.Status.WAITING_REVIEW
+            ),
             "attempts": execution.attempts.all() if execution else [],
             "dependencies": TaskItem.objects.filter(
                 owner=request.user, pk__in=proposal.content.get("dependencies", [])
@@ -134,7 +154,11 @@ def edit(request, proposal_id):
     form = form_for(proposal, request.user, request.POST if request.method == "POST" else None)
     if request.method == "POST" and form.is_valid():
         try:
-            save_proposal(proposal.id, request.user, request.POST)
+            save_proposal(
+                proposal.id,
+                request.user,
+                {**form.content(), "version": form.cleaned_data["version"]},
+            )
         except (ValidationError, MailError) as exc:
             form.add_error(
                 None, "；".join(exc.messages) if isinstance(exc, ValidationError) else str(exc)
@@ -165,7 +189,14 @@ def decide(request, proposal_id):
 def resume(request, proposal_id):
     owned_proposal(request, proposal_id)
     try:
-        resume_proposal(proposal_id, request.user)
+        resume_proposal(
+            proposal_id,
+            request.user,
+            version=request.POST.get("version"),
+            run_id=request.POST.get("run_id"),
+            execution_id=request.POST.get("execution_id"),
+            attempts=request.POST.get("attempts"),
+        )
     except ValidationError as exc:
         show_error(request, exc)
     return redirect("action_review", proposal_id=proposal_id)

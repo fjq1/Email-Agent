@@ -1,15 +1,13 @@
 """指令只转换成有限、可预览的计划；模型不直接获得邮箱工具或执行权限。"""
 
-import json
 from datetime import date
 from typing import Literal
 
-from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import Field, model_validator
 
 from .drafting import ComposeRequest, mentioned_addresses
-from .models import get_chat_model, mail_model_extra_body
 from .schemas import StructuredData
+from .structured import invoke
 from .understanding import UnderstandingError
 
 
@@ -94,34 +92,19 @@ unsupported 的 explanation 和 clarifications 只用简洁自然的中文说明
 
 def parse_command(instruction, *, mailbox, timezone_name, current_time, provider):
     try:
-        client = get_chat_model(provider, extra_body=mail_model_extra_body(provider))
-        structured = client.with_structured_output(
-            CommandSpec, method="json_mode", include_raw=True
+        result, usage = invoke(
+            provider,
+            CommandSpec,
+            COMMAND_PROMPT,
+            {
+                "instruction": instruction,
+                "current_mailbox": mailbox.email_address,
+                "provider": mailbox.provider,
+                "timezone": timezone_name,
+                "current_time": current_time.isoformat(),
+            },
         )
-        result = structured.invoke(
-            [
-                SystemMessage(
-                    content=COMMAND_PROMPT
-                    + "\nJSON Schema:\n"
-                    + json.dumps(CommandSpec.model_json_schema(), ensure_ascii=False)
-                ),
-                HumanMessage(
-                    content=json.dumps(
-                        {
-                            "instruction": instruction,
-                            "current_mailbox": mailbox.email_address,
-                            "provider": mailbox.provider,
-                            "timezone": timezone_name,
-                            "current_time": current_time.isoformat(),
-                        },
-                        ensure_ascii=False,
-                    )
-                ),
-            ]
-        )
-        if result.get("parsed") is None or result.get("parsing_error"):
-            raise ValueError
-        spec = result["parsed"].model_dump(mode="json")
+        spec = result.model_dump(mode="json")
         if spec["action"] == "compose_email":
             addresses = spec["compose"]["to"] + spec["compose"]["cc"]
             if any(value.casefold() not in mentioned_addresses(instruction) for value in addresses):
@@ -138,10 +121,7 @@ def parse_command(instruction, *, mailbox, timezone_name, current_time, provider
                 and suggestion["value"] not in suggestion["evidence"]
             ):
                 raise ValueError
-        usage = getattr(result["raw"], "usage_metadata", None) or {}
-        return spec, {
-            key: usage.get(key, 0) for key in ("input_tokens", "output_tokens", "total_tokens")
-        }
+        return spec, usage
     except Exception:
         raise UnderstandingError(
             "指令暂未解析成功，请检查模型配置或换一种说法后重试。", "command_parse_failed"

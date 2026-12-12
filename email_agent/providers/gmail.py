@@ -218,9 +218,11 @@ class GmailProvider(MailProvider):
             "delivery_confirmed": False,
         }
 
-    def get_thread(self, token, thread_id, page_size, cursor=""):
+    def get_thread(self, token, thread_id, page_size, cursor="", folder="all", metadata_only=False):
         data = self.get_json(
-            token, f"{API}/threads/{quote(thread_id, safe='')}", {"format": "full"}
+            token,
+            f"{API}/threads/{quote(thread_id, safe='')}",
+            {"format": "metadata" if metadata_only else "full"},
         )
         try:
             offset = int(cursor or 0)
@@ -230,9 +232,11 @@ class GmailProvider(MailProvider):
             raise MailError("会话分页已失效，请从第一页重新查看。", "invalid_cursor") from None
         # Gmail 会话接口一次返回整个会话；这里只解析当前页，统一为分页展示。
         messages = data.get("messages", [])
+        if folder != "all":
+            messages = [item for item in messages if folder.upper() in item.get("labelIds", [])]
         next_offset = offset + page_size
         return MessagePage(
-            [self._message(item, full=True) for item in messages[offset:next_offset]],
+            [self._message(item, full=not metadata_only) for item in messages[offset:next_offset]],
             str(next_offset) if next_offset < len(messages) else "",
         )
 

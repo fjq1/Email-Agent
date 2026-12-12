@@ -137,3 +137,95 @@ def test_model_request_protocol_without_network(configured_providers, provider, 
     assert body["model"] == configured_providers[provider]["model"]
     if provider == "openai":
         assert body["store"] is False
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("provider", ["bailian", "deepseek", "openai"])
+@pytest.mark.parametrize("native", [True, False])
+def test_agent_protocol_round_trip(
+    configured_providers, provider, native, owner, mailbox, settings, monkeypatch, checkpoints
+):
+    import uuid
+
+    from email_agent.services import mailboxes
+    from email_agent.services.agent_runtime import advance_task, create_task
+
+    settings.MAIL_ANALYSIS_PROVIDER = provider
+    settings.AGENT_JSON_PROVIDERS = [] if native else [provider]
+    monkeypatch.setattr(mailboxes, "search_messages", lambda *a, **kw: ([], ""))
+    task, _ = create_task(owner, mailbox=mailbox, instruction="找会议", submission_key=uuid.uuid4())
+    requests = []
+
+    def respond(request):
+        requests.append(json.loads(request.content))
+        i = len(requests)
+        text = json.dumps(
+            [
+                {"capabilities": ["mail"]},
+                {"kind": "tool", "name": "search_emails", "arguments": {"keywords": ["meeting"]}},
+                {"kind": "answer", "text": "没有结果"},
+            ][i - 1]
+        )
+        calling = i == 2 and native
+        fn = {"name": "search_emails", "arguments": json.dumps({"keywords": ["meeting"]})}
+        if provider == "openai":
+            output = (
+                {"id": "fc_1", "type": "function_call", "call_id": "call_1", **fn}
+                if calling
+                else {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": text, "annotations": []}],
+                }
+            )
+            payload = {
+                "id": "resp_test",
+                "object": "response",
+                "created_at": 1,
+                "status": "completed",
+                "output": [{**output, "status": "completed"}],
+                "parallel_tool_calls": False,
+                "tool_choice": "auto",
+                "tools": [],
+            }
+        else:
+            message = {"role": "assistant", "content": None if calling else text}
+            if calling:
+                message["tool_calls"] = [{"id": "call_1", "type": "function", "function": fn}]
+            payload = {
+                "id": "chatcmpl_test",
+                "object": "chat.completion",
+                "created": 1,
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "tool_calls" if calling else "stop",
+                        "message": message,
+                    }
+                ],
+                "usage": {"prompt_tokens": 4, "completion_tokens": 1, "total_tokens": 5},
+            }
+        return httpx2.Response(200, json={**payload, "model": task.model_name})
+
+    original_client = openai.OpenAI
+    with httpx2.Client(transport=httpx2.MockTransport(respond)) as http_client:
+
+        def isolated_client(**options):
+            options["http_client"] = http_client
+            return original_client(**options)
+
+        with patch("openai.OpenAI", side_effect=isolated_client):
+            task = advance_task(owner, task.id, 1)
+    assert task.run.status == "succeeded", (task.run.last_error_code, len(requests))
+    assert (
+        len(requests) == 3 and task.usage["models"] == 3 and task.calls.get().status == "succeeded"
+    )
+    assert task.result["answer"] == "没有结果"
+    assert bool(requests[1].get("tools")) is native
+    assert "search_emails" in str(requests[1]) and "propose_email" not in str(
+        requests[1].get("tools", [])
+    )
+    assert "has_more" in str(requests[2])
+    if native:
+        assert "call_1" in str(requests[2])

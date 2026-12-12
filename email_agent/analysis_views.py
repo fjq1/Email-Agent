@@ -72,7 +72,7 @@ def detail(request, analysis_id):
             ],
             "task_sources": task_sources,
             "reply_proposal": ActionProposal.objects.filter(
-                source_key=f"reply:{analysis.message_id}", run__owner=request.user
+                analysis__message_id=analysis.message_id, kind="send_reply", run__owner=request.user
             ).first(),
         },
     )

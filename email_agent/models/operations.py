@@ -18,6 +18,10 @@ class AgentRun(TimestampedModel):
     class Status(models.TextChoices):
         PENDING = "pending", "等待执行"
         RUNNING = "running", "执行中"
+        WAITING_INPUT = "waiting_input", "等待补充"
+        PAUSED = "paused", "可继续"
+        PARTIAL = "partial", "部分完成"
+        CANCELLED = "cancelled", "已取消"
         WAITING_REVIEW = "waiting_review", "等待审核"
         SUCCEEDED = "succeeded", "已完成"
         REJECTED = "rejected", "已拒绝"

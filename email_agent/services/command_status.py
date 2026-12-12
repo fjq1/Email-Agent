@@ -18,6 +18,7 @@ def run_status(status, error=""):
     return AgentRun.Status.SUCCEEDED
 
 
+@transaction.atomic
 def set_status(plan, status, error=""):
     """业务步骤更新时也保存尚未落库的进度字段，沿用原有同步编排入口。"""
     plan.status, plan.error_message = status, error[:500]

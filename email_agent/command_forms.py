@@ -1,7 +1,6 @@
 """指令、计划和偏好表单；所有邮箱选择都限定在当前登录用户内。"""
 
 import uuid
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django import forms
 
@@ -10,6 +9,8 @@ from email_agent.intelligence.commands import SearchFilters
 from email_agent.intelligence.models import PROVIDER_LABELS, provider_statuses
 from email_agent.models import MailboxAccount, UserPreference
 from email_agent.services.preferences import LANGUAGES, TONES, validate_preference
+
+from .services.content import clean_zone
 
 ACTION_CHOICES = [
     ("search", "仅检索"),
@@ -20,16 +21,6 @@ ACTION_CHOICES = [
     ("preference_only", "仅提出偏好"),
     ("unsupported", "暂不支持，需修改计划"),
 ]
-
-
-def clean_zone(value):
-    try:
-        ZoneInfo(value)
-    except (ZoneInfoNotFoundError, ValueError):
-        raise forms.ValidationError(
-            "请填写有效时区，例如 Asia/Shanghai 或 America/New_York。"
-        ) from None
-    return value
 
 
 class CommandStartForm(forms.Form):

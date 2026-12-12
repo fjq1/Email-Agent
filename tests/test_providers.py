@@ -362,3 +362,27 @@ def test_microsoft_silent_token_refresh_uses_saved_account(oauth_settings):
     assert token == "refreshed-token"
     assert saved["home_account_id"] == "home-id"
     assert app.acquire_token_silent_with_error.call_args.kwargs["force_refresh"] is True
+
+
+@pytest.mark.parametrize("provider", ["gmail", "outlook"])
+def test_agent_thread_requests_metadata_only_in_selected_folder(provider, mail_http):
+    def reply(request):
+        if provider == "gmail":
+            assert request.url.params["format"] == "metadata"
+            return httpx.Response(
+                200,
+                json={
+                    "messages": [
+                        {"id": "1", "threadId": "t", "labelIds": ["INBOX"]},
+                        {"id": "2", "threadId": "t", "labelIds": ["SENT"]},
+                    ]
+                },
+            )
+        assert "/mailFolders/inbox/" in request.url.path
+        assert "body" not in request.url.params["$select"].split(",")
+        return httpx.Response(200, json={"value": [{"id": "1", "conversationId": "t"}]})
+
+    mail_http(reply)
+    client = GmailProvider() if provider == "gmail" else OutlookProvider()
+    page = client.get_thread("token", "t", 5, folder="inbox", metadata_only=True)
+    assert [(msg.id, msg.body_text) for msg in page.messages] == [("1", None)]

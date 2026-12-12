@@ -1,16 +1,14 @@
 """新邮件与多轮改稿共用的模型契约：只生成草稿数据，不拥有发送工具。"""
 
-import json
 import re
 
 from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.validators import validate_email
-from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import Field, field_validator
 
-from .models import get_chat_model, mail_model_extra_body
 from .schemas import StructuredData
+from .structured import invoke
 from .understanding import UnderstandingError
 
 
@@ -92,6 +90,12 @@ to/cc 未要求改变时填 null，代表原样保留。summary 用中文简要�
 """
 
 
+def unsigned_body(body, signature):
+    if signature and body.rstrip().endswith("\n\n" + signature):
+        return body.rstrip()[: -len(signature)].rstrip()
+    return body
+
+
 def generate_draft(
     *, mode, instruction, current, preferences, provider, source=None, history=(), options=None
 ):
@@ -105,39 +109,23 @@ def generate_draft(
         style.update({key: value for key, value in (options or {}).items() if value})
         draft = dict(current)
         signature = preferences.get("signature", {}).get("value", "").strip()
-        had_signature = bool(signature and draft.get("body", "").rstrip().endswith(signature))
-        if had_signature:
-            draft["body"] = draft["body"].rstrip()[: -len(signature)].rstrip()
-        model = get_chat_model(provider, extra_body=mail_model_extra_body(provider))
-        response = model.with_structured_output(
-            DraftOutput, method="json_mode", include_raw=True
-        ).invoke(
-            [
-                SystemMessage(
-                    content=DRAFT_PROMPT
-                    + "\nJSON Schema:\n"
-                    + json.dumps(DraftOutput.model_json_schema(), ensure_ascii=False)
-                ),
-                HumanMessage(
-                    content=json.dumps(
-                        {
-                            "draft_mode": mode,
-                            "instruction": instruction,
-                            "current_draft": draft,
-                            "handling_style": style,
-                            "saved_signature_present": had_signature,
-                            "saved_signature_available": bool(signature),
-                            "source_mail": source or {},
-                            "conversation": list(history),
-                        },
-                        ensure_ascii=False,
-                    )
-                ),
-            ]
+        draft["body"] = unsigned_body(current["body"], signature)
+        had_signature = draft["body"] != current["body"]
+        result, usage = invoke(
+            provider,
+            DraftOutput,
+            DRAFT_PROMPT,
+            {
+                "draft_mode": mode,
+                "instruction": instruction,
+                "current_draft": draft,
+                "handling_style": style,
+                "saved_signature_present": had_signature,
+                "saved_signature_available": bool(signature),
+                "source_mail": source or {},
+                "conversation": list(history),
+            },
         )
-        if response.get("parsing_error") or response.get("parsed") is None:
-            raise ValueError
-        result = response["parsed"]
         content = {
             "from": current["from"],
             # 初次写信的地址由已校验的解析结果固定，模型只负责撰写主题和正文。
@@ -162,13 +150,10 @@ def generate_draft(
             raise UnderstandingError(
                 "正文与签名超过长度限制，请要求助理缩短内容后再试。", "draft_too_long"
             )
-        usage = getattr(response["raw"], "usage_metadata", None) or {}
         return {
             "content": content,
             "summary": result.summary,
-            "usage": {
-                key: usage.get(key, 0) for key in ("input_tokens", "output_tokens", "total_tokens")
-            },
+            "usage": usage,
             "provider": provider,
             "model_name": settings.MODEL_PROVIDERS[provider]["model"],
         }

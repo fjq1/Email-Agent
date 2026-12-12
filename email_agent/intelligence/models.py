@@ -34,6 +34,11 @@ def get_chat_model(provider: str | None = None, *, extra_body: dict | None = Non
         "timeout": settings.LLM_TIMEOUT_SECONDS,
         "max_retries": settings.LLM_MAX_RETRIES,
     }
+    from .structured import meter
+
+    if tracker := meter.get():
+        options["timeout"] = min(options["timeout"], tracker.remaining())
+        options["max_retries"] = 0
     # 部分推理模型不接受 temperature，留空时完全省略该参数。
     if config["temperature"] is not None:
         options["temperature"] = config["temperature"]

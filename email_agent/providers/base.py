@@ -9,6 +9,17 @@ import httpx
 from django.conf import settings
 
 
+def request_timeout():
+    from email_agent.intelligence.structured import meter
+
+    tracker = meter.get()
+    return (
+        min(settings.MAIL_HTTP_TIMEOUT, tracker.remaining())
+        if tracker
+        else settings.MAIL_HTTP_TIMEOUT
+    )
+
+
 class MailError(Exception):
     def __init__(self, message, code="mail_error"):
         super().__init__(message)
@@ -91,7 +102,7 @@ class MailProvider:
         headers.update(self.request_headers())
         try:
             # 不自动跟随跳转，避免将授权头发送到重定向后的其他站点。
-            with httpx.Client(timeout=settings.MAIL_HTTP_TIMEOUT, follow_redirects=False) as client:
+            with httpx.Client(timeout=request_timeout(), follow_redirects=False) as client:
                 with client.stream("GET", url, params=params, headers=headers) as response:
                     if response.status_code == 401:
                         raise AccessTokenExpired()
@@ -133,7 +144,7 @@ class MailProvider:
         if operation_id:
             headers["client-request-id"] = str(operation_id)
         try:
-            with httpx.Client(timeout=settings.MAIL_HTTP_TIMEOUT, follow_redirects=False) as client:
+            with httpx.Client(timeout=request_timeout(), follow_redirects=False) as client:
                 with client.stream("POST", url, json=payload, headers=headers) as response:
                     if response.status_code == 401:
                         raise AccessTokenExpired()

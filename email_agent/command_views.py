@@ -1,9 +1,10 @@
 """指令与偏好的界面入口。GET 只展示，解析/检索/分析/批准/保存均使用 POST。"""
 
+from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import ValidationError
-from django.db.models import prefetch_related_objects
+from django.db.models import Prefetch, prefetch_related_objects
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.cache import never_cache
@@ -16,8 +17,15 @@ from email_agent.command_forms import (
     ModelProviderForm,
     PreferenceForm,
 )
-from email_agent.models import ActionExecution, CommandPlan, TaskItem, UserPreference
-from email_agent.services import commands
+from email_agent.models import (
+    ActionExecution,
+    AgentTask,
+    CommandAction,
+    CommandPlan,
+    TaskItem,
+    UserPreference,
+)
+from email_agent.services import agent_runtime, commands
 from email_agent.services.command_status import display_status
 from email_agent.services.preferences import (
     change_preference,
@@ -34,10 +42,28 @@ def error_message(exc):
 @login_required
 @require_http_methods(["GET", "POST"])
 @never_cache
-def index(request):
+def index(request, preview=False):
+    agent_enabled = settings.AGENT_COMMANDS_ENABLED or preview
     form = CommandStartForm(request.POST if request.method == "POST" else None, owner=request.user)
     if request.method == "POST" and form.is_valid():
         try:
+            key = form.cleaned_data["submission_key"]
+            previous = AgentTask.objects.filter(run__owner=request.user, submission_key=key).first()
+            if previous:
+                return redirect("agent_detail", task_id=previous.pk)
+            if agent_enabled:
+                legacy = CommandPlan.objects.filter(
+                    run__owner=request.user, submission_key=key
+                ).first()
+                if legacy:
+                    return redirect("command_detail", plan_id=legacy.pk)
+                task, created = agent_runtime.create_task(request.user, **form.cleaned_data)
+                if created:
+                    try:
+                        agent_runtime.advance_task(request.user, task.pk, task.version)
+                    except ValidationError as exc:
+                        messages.error(request, error_message(exc))
+                return redirect("agent_detail", task_id=task.pk)
             plan = commands.create_command(request.user, **form.cleaned_data)
         except ValidationError as exc:
             form.add_error(None, error_message(exc))
@@ -50,12 +76,22 @@ def index(request):
     )
     for plan in plans:
         display_status(plan)
+    recent = (
+        AgentTask.objects.filter(run__owner=request.user, mailbox__owner=request.user)
+        .select_related("run", "mailbox")
+        .only(
+            "id", "mailbox__email_address", "run__status", "run__kind", "instruction", "created_at"
+        )[:20]
+    )
+    plans.extend(recent)
+    plans.sort(key=lambda item: item.created_at, reverse=True)
     return render(
         request,
         "email_agent/commands.html",
         {
             "form": form,
-            "plans": plans,
+            "plans": plans[:20],
+            "agent_enabled": agent_enabled,
         },
     )
 
@@ -84,10 +120,21 @@ def detail(request, plan_id):
             },
         )
     prefetch_related_objects(
-        [plan], "items", "actions__proposal__executions", "actions__proposal__run"
+        [plan],
+        "items",
+        Prefetch(
+            "actions",
+            queryset=CommandAction.objects.select_related("proposal__run", "item").prefetch_related(
+                "proposal__executions"
+            ),
+        ),
     )
     display_status(plan)
-    actions = list(plan.actions.select_related("proposal__run", "proposal__analysis"))
+    actions = list(plan.actions.all())
+    dependencies = TaskItem.objects.filter(owner=request.user).in_bulk(
+        [pk for action in actions for pk in action.proposal.content.get("dependencies", [])]
+    )
+    by_id = {str(pk): item for pk, item in dependencies.items()}
     confirmed_versions = {entry["action_id"]: entry["version"] for entry in plan.approved_manifest}
     for action in actions:
         proposal = action.proposal
@@ -100,15 +147,17 @@ def detail(request, plan_id):
         )
         # 未经过批量确认时，展示单项审核的实际当前版本，不能继续查旧预览的执行记录。
         action.execution_version = confirmed_versions.get(action.pk, proposal.version)
-        action.execution = proposal.executions.filter(version=action.execution_version).first()
+        action.execution = next(
+            (e for e in proposal.executions.all() if e.version == action.execution_version), None
+        )
         if action.execution and action.execution.status in {
             ActionExecution.Status.SUCCEEDED,
             ActionExecution.Status.ACCEPTED,
         }:
             action.error_message = ""  # 手动重试已成功时，不继续显示批量执行的旧失败提示。
-        action.dependencies = TaskItem.objects.filter(
-            owner=request.user, pk__in=proposal.content.get("dependencies", [])
-        )
+        action.dependencies = [
+            by_id[pk] for pk in proposal.content.get("dependencies", []) if pk in by_id
+        ]
         action.reused = (
             action.item_id is not None and proposal.analysis_id != action.item.analysis_id
         )
@@ -169,7 +218,9 @@ def edit(request, plan_id):
     )
     if request.method == "POST" and form.is_valid():
         try:
-            commands.save_plan(plan.id, request.user, request.POST)
+            commands.save_plan(
+                plan.id, request.user, {**form.cleaned_data, "spec": form.spec(plan.spec)}
+            )
         except ValidationError as exc:
             form.add_error(None, error_message(exc))
         else:

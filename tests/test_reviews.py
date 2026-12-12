@@ -297,7 +297,14 @@ def test_unknown_send_outcome_is_never_retried(owner, analysis, mail_api):
     assert proposal.executions.get().status == "unknown"
     with pytest.raises(ValidationError, match="重新处理"):
         restart_proposal(proposal.id, owner, 1)
-    resume_proposal(proposal.id, owner)
+    resume_proposal(
+        proposal.id,
+        owner,
+        version=1,
+        run_id=proposal.run_id,
+        execution_id=proposal.executions.get().id,
+        attempts=1,
+    )
     decide_proposal(proposal.id, owner, 1, "approve")
     assert len(mail_api[0]) == 1
 
@@ -311,7 +318,26 @@ def test_definite_rejection_can_retry_same_approved_version(owner, analysis, mai
     decide_proposal(proposal.id, owner, 1, "approve")
     assert proposal.executions.get().status == "failed"
     mail_api[1]["status"] = 200
-    resume_proposal(proposal.id, owner)
+    prepare_proposal(analysis.id, owner)
+    decide_proposal(proposal.id, owner, 1, "approve")
+    assert len(mail_api[0]) == 1
+    with pytest.raises(ValidationError):
+        resume_proposal(
+            proposal.id,
+            owner,
+            version=2,
+            run_id=proposal.run_id,
+            execution_id=proposal.executions.get().id,
+            attempts=1,
+        )
+    resume_proposal(
+        proposal.id,
+        owner,
+        version=1,
+        run_id=proposal.run_id,
+        execution_id=proposal.executions.get().id,
+        attempts=1,
+    )
     assert proposal.executions.get().status == "succeeded"
     assert len(mail_api[0]) == 2
     assert proposal.decisions.count() == 1

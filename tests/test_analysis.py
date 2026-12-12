@@ -13,8 +13,12 @@ from django.urls import reverse
 from email_agent.intelligence.schemas import MailUnderstanding
 from email_agent.intelligence.understanding import ground_result
 from email_agent.models import AgentRun, EmailMessage, TaskCandidate, TaskSource
-from email_agent.services.analysis import analyze_message, resume_analysis, source_snapshot
-from email_agent.workflows.mail_processing import candidates_node
+from email_agent.services.analysis import (
+    analyze_message,
+    resume_analysis,
+    source_snapshot,
+    store_candidates,
+)
 
 pytestmark = [pytest.mark.django_db(transaction=True), pytest.mark.usefixtures("checkpoints")]
 
@@ -185,12 +189,10 @@ def test_repeat_reminder_reuses_candidate_but_preserves_changed_deadline(owner, 
 
 def test_retry_after_model_result_saved_does_not_call_model_again(owner, email, model_api):
     def fail_after_save(state):
-        candidates_node(state)
+        store_candidates(state)
         raise RuntimeError("模拟保存结果后请求中断")
 
-    with patch(
-        "email_agent.workflows.mail_processing.candidates_node", side_effect=fail_after_save
-    ):
+    with patch("email_agent.services.analysis.store_candidates", side_effect=fail_after_save):
         analysis = analyze_message(email.id, owner, timezone_name="Asia/Shanghai")
     assert analysis.run.status == AgentRun.Status.FAILED
     assert analysis.payload and len(model_api[0]) == 1
@@ -208,6 +210,7 @@ def test_bad_evidence_is_corrected_once_without_saving_invented_fact(owner, emai
     assert analysis.run.status == AgentRun.Status.SUCCEEDED
     assert len(model_api[0]) == 2
     assert "邮件中不存在的话" not in str(analysis.payload)
+    assert analysis.usage["total_tokens"] == 400
 
 
 def test_recurring_instances_are_kept_separate(owner, email, model_api):
@@ -289,3 +292,72 @@ def test_other_user_cannot_read_analyze_or_retry(
         client.get(reverse("task_candidate", args=[TaskCandidate.objects.get().id])).status_code
         == 404
     )
+
+
+def test_task_key_preserves_address_identity(email):
+    from types import SimpleNamespace
+
+    from email_agent.services.analysis import _task_key
+
+    task = sample_result()["tasks"][0]
+    keys = set()
+    for address in ("ab", "a.b", "a+b"):
+        task["owner"]["email"] = address + "@example.org"
+        keys.add(_task_key(SimpleNamespace(message=email), task))
+    assert len(keys) == 3
+
+
+def test_agent_search_read_analyze_suggest_then_approve_task(
+    client, owner, email, settings, model_api
+):
+    """真实 Web、检查点、业务表及 JSON 客户端，仅替换邮箱和模型网络边界。"""
+    import uuid
+
+    from email_agent.agent.tools import mailbox as mailbox_tools
+    from email_agent.models import AgentTask, AnalysisResult, TaskItem
+
+    settings.AGENT_JSON_PROVIDERS = ["bailian"]
+    calls, outputs = model_api
+    instruction = "搜索季度报告，提取待办，并保留财务数据依赖"
+
+    def tool(name, **args):
+        return {"kind": "tool", "name": name, "arguments": args}
+
+    outputs[:] = [
+        {"capabilities": ["mail", "task"]},
+        tool("search_emails", keywords=["季度报告"]),
+        tool("read_email", ref="mail_1"),
+        tool("analyze_email", ref="mail_1"),
+        sample_result(),
+        tool("propose_task", ref="mail_1", index=0),
+        {
+            "kind": "answer",
+            "text": "已准备待审核的报告事项。",
+            "sources": [{"ref": "mail_1", "quote": "提交季度报告"}],
+        },
+    ]
+    client.force_login(owner)
+    with patch.object(mailbox_tools, "mailboxes") as provider:
+        provider.search_messages.return_value = ([email], "")
+        provider.read_message.return_value = email
+        response = client.post(
+            "/agent/",
+            {
+                "instruction": instruction,
+                "submission_key": uuid.uuid4(),
+                "mailbox": email.mailbox_id,
+            },
+        )
+    task = AgentTask.objects.get()
+    assert task.run.status == "succeeded", task.run.last_error_code
+    assert len(calls) == task.usage["models"] == 7 and task.usage["total_tokens"] == 1400
+    assert task.calls.count() == 4 and not TaskItem.objects.exists()
+    assert (
+        AnalysisResult.objects.get().source_snapshot["processing_request"]["instruction"]
+        == instruction
+    )
+    assert "提交季度报告" in client.get(response.url).content.decode()
+    client.post(
+        response.url + "approve/", {"version": task.version, "action_ids": [task.actions.get().pk]}
+    )
+    assert TaskItem.objects.get().title == "提交季度报告" and len(calls) == 7
