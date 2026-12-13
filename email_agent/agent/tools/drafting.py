@@ -43,6 +43,12 @@ class Reply(Sourced):
 
 
 class Task(Sourced):
+    item_number: int = Field(
+        default=1,
+        ge=1,
+        le=20,
+        description="同一正文片段中独立事项按原文顺序从 1 编号。重述同一事项必须沿用原序号。",
+    )
     title: str = Field(min_length=1, max_length=300)
     description: str = Field(min_length=1, max_length=1500)
     owner: str | None = None
@@ -56,6 +62,15 @@ class Task(Sourced):
     recurring: bool = False
     occurrence: str | None = None
     uncertainties: list[str] = Field(default_factory=list, max_length=10)
+
+    @property
+    def origin(self):
+        primary = next((key for key in self.sources if key.startswith(self.ref + "_p")), None)
+        if not primary and self.ref + "_subject" in self.sources:
+            primary = self.ref + "_subject"
+        if not primary:
+            raise ValidationError("请引用提出事项的正文或主题。")
+        return f"{primary}:{self.item_number}"
 
 
 def link(task, call, proposal, *, reused=False):
@@ -71,7 +86,11 @@ def link(task, call, proposal, *, reused=False):
         },
     )
     return {
+        "proposal_ref": f"action_{item.pk}",
         "kind": proposal.kind,
+        "title": proposal.content.get("subject") or proposal.content.get("title", ""),
+        "to": proposal.content.get("to", []),
+        "preview": proposal.content.get("body", "")[:120],
         "review": proposal.review_state,
         "reused": not created or item.reused,
     }
@@ -84,6 +103,7 @@ def finding(task, args):
         {"field": "body_text" if row["field"] == "body" else row["field"], "quote": row["quote"]}
         for row in quotes.values()
     ]
+    origin = None
     reply = None
     tasks = []
     if isinstance(args, Reply):
@@ -92,6 +112,7 @@ def finding(task, args):
         reply = {"subject": args.subject, "body": args.body, "evidence": evidence}
         summary = args.subject
     else:
+        origin = args.origin.removeprefix(args.ref + "_")
         if (args.due_date or args.due_time) and not args.deadline_raw:
             raise ValidationError("请提供截止日期原文和对应证据。")
         if args.owner_email and not args.owner:
@@ -129,7 +150,11 @@ def finding(task, args):
         reply_draft=reply,
     )
     return save_agent_finding(
-        task, args.ref, result, use_signature=isinstance(args, Reply) and args.use_saved_signature
+        task,
+        args.ref,
+        result,
+        origin=origin,
+        use_signature=isinstance(args, Reply) and args.use_saved_signature,
     )
 
 
@@ -142,20 +167,29 @@ def propose_reply(task, args, budget):
 def propose_task(task, args, budget):
     analysis = finding(task, args)
     source = analysis.task_sources.get()
-    if TaskItem.objects.filter(candidate=source.candidate).exists():
-        return {"already_created": True}
+    location = {"ref": args.ref, "sources": args.sources, "origin": args.origin}
+    existing = TaskItem.objects.filter(candidate=source.candidate, owner=task.run.owner).first()
+    if existing:
+        return {
+            **location,
+            "already_created": True,
+            "title": existing.title,
+            "status": existing.status,
+            "due_date": str(existing.due_date) if existing.due_date else None,
+        }
     proposal = prepare_proposal(analysis.id, task.run.owner, candidate_id=source.candidate_id)
-    return link(task, budget.call, proposal, reused=proposal.analysis_id != analysis.id)
+    return {
+        **location,
+        **link(task, budget.call, proposal, reused=proposal.analysis_id != analysis.id),
+        "due_date": proposal.content.get("due_date"),
+        "due_time": proposal.content.get("due_time"),
+    }
 
 
 def propose_email(task, args, budget):
     recipients = {addr.casefold() for addr in args.to + args.cc}
     if not recipients.issubset(mentioned_addresses(task.goal)):
         raise ValidationError("地址必须由用户明确提供。")
-    key = fingerprint(
-        [sorted(a.casefold() for a in args.to), sorted(a.casefold() for a in args.cc)]
-    )
-    identity = uuid.uuid5(task.pk, key)
     content = {
         "from": task.mailbox.email_address,
         "to": args.to,
@@ -163,5 +197,14 @@ def propose_email(task, args, budget):
         "subject": args.subject,
         "body": signed_body(args.body, task.preference_snapshot, args.use_saved_signature),
     }
-    proposal = prepare_new_proposal(task, identity, content)
+    # Keep the original identity stable across retries and subsequent manual edits.
+    key = fingerprint(
+        [
+            sorted(a.casefold() for a in args.to),
+            sorted(a.casefold() for a in args.cc),
+            content["subject"],
+            content["body"],
+        ]
+    )
+    proposal = prepare_new_proposal(task, uuid.uuid5(task.pk, key), content)
     return link(task, budget.call, proposal)

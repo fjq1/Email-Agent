@@ -83,7 +83,7 @@ def test_agent_compose_only_explicit_addresses(owner, mailbox):
         owner,
         mailbox=mailbox,
         submission_key=uuid.uuid4(),
-        instruction="请给 test@example.org 写信讨论项目",
+        instruction="请分别给 test@example.org 和 copy@example.org 写信讨论项目",
     )
     task.scope = Scope(capabilities=["compose"]).model_dump(mode="json")
     task.save()
@@ -97,22 +97,24 @@ def test_agent_compose_only_explicit_addresses(owner, mailbox):
         {"to": ["bad@example.org"], "subject": "Subject", "body": "Text"},
     )
     assert "error" in bad and not task.actions.exists()
-    for key in ["b", "c"]:
-        dispatch(
-            task,
-            budget,
-            key,
-            "propose_email",
-            {"to": ["test@example.org"], "subject": "Subject", "body": "Text"},
-        )
-    assert task.actions.count() == 1
+    draft = {"to": ["test@example.org"], "subject": "Subject", "body": "Text"}
+    first = dispatch(task, budget, "b", "propose_email", draft)
+    assert dispatch(task, budget, "b", "propose_email", draft) == first
+    reused = dispatch(task, budget, "c", "propose_email", draft)
+    assert reused["reused"] and reused["proposal_ref"] == first["proposal_ref"]
+    for key, changes in [("d", {"to": ["copy@example.org"]}), ("e", {"subject": "Other"})]:
+        other = dispatch(task, budget, key, "propose_email", {**draft, **changes})
+        assert not other["reused"] and other["proposal_ref"] != first["proposal_ref"]
+    assert task.actions.count() == 3
     assert not ActionExecution.objects.exists()
 
 
-def test_stop_remaining_confirmed_actions(
-    owner, mailbox, review_message, review_mail_api, monkeypatch, client
+@pytest.mark.parametrize("resume", [False, True])
+def test_interrupted_batch_can_stop_or_continue(
+    owner, mailbox, review_message, review_mail_api, monkeypatch, client, resume
 ):
-    monkeypatch.setattr("email_agent.services.batches.CHUNK_SIZE", 1)
+    from email_agent.services import batches
+
     mailbox.can_send = True
     mailbox.save()
     task, _ = create_task(
@@ -148,11 +150,24 @@ def test_stop_remaining_confirmed_actions(
     task.run.save()
     client.force_login(owner)
     url = f"/agent/tasks/{task.pk}/"
-    client.post(
-        url + "approve/",
-        {"version": 1, "action_ids": list(task.actions.values_list("pk", flat=True))},
-    )
+    original = batches.decide_proposal
+
+    def interrupted(*args):
+        if TaskItem.objects.exists():
+            raise SystemExit()
+        return original(*args)
+
+    data = QueryDict(mutable=True)
+    data.setlist("action_ids", list(task.actions.values_list("pk", flat=True)))
+    with monkeypatch.context() as patch, pytest.raises(SystemExit):
+        patch.setattr(batches, "decide_proposal", interrupted)
+        user_action(owner, task.pk, 1, "approve", data)
     assert "停止剩余批次" in client.get(url).content.decode()
+    if resume:
+        client.post(url + "execute/", {"version": 2})
+        assert len(review_mail_api[0]) == 1 and TaskItem.objects.count() == 1
+        assert task.actions.filter(dispatched_at__isnull=False).count() == 2
+        return
     client.post(url + "stop_batch/", {"version": 2})
     client.post(url + "execute/", {"version": 3})
     task.refresh_from_db()
@@ -160,3 +175,42 @@ def test_stop_remaining_confirmed_actions(
         task.run.status == "cancelled" and not review_mail_api[0] and TaskItem.objects.count() == 1
     )
     assert "停止剩余批次" not in client.get(url).content.decode()
+
+
+@pytest.mark.usefixtures("review_mail_api")
+def test_tasks_use_message_passage_and_ordinal_across_runs(owner, mailbox, review_message):
+    from email_agent.services.reviews import decide_proposal
+
+    def start():
+        task, _ = create_task(
+            owner, mailbox=mailbox, submission_key=uuid.uuid4(), instruction="提取待办"
+        )
+        task.scope = Scope(capabilities=["mail", "task"]).model_dump(mode="json")
+        task.context = {"refs": {"mail_1": {"id": str(review_message.id)}}}
+        task.save()
+        result = dispatch(task, Budget(task), "1", "read_emails", {"refs": ["mail_1"]})
+        assert result["messages"][0]["read"]
+        return task
+
+    task = start()
+    args = dict(ref="mail_1", sources=["mail_1_p1"], title="处理报告", description="提交季度报告")
+    first = dispatch(task, Budget(task), "2", "propose_task", args)
+    repeated = dispatch(
+        task, Budget(task), "3", "propose_task", {**args, "title": "提交报告", "owner": "收件人"}
+    )
+    assert repeated["reused"] and repeated["proposal_ref"] == first["proposal_ref"]
+    second = dispatch(
+        task,
+        Budget(task),
+        "4",
+        "propose_task",
+        {**args, "item_number": 2, "description": "回复确认"},
+    )
+    assert second["proposal_ref"] != first["proposal_ref"] and task.actions.count() == 2
+    proposal = task.actions.first().proposal
+    decide_proposal(proposal.pk, owner, proposal.version, "approve")
+    TaskItem.objects.update(status="cancelled")
+    again = start()
+    result = dispatch(again, Budget(again), "2", "propose_task", {**args, "title": "再次改写"})
+    assert result["already_created"] and result["status"] == "cancelled"
+    assert not again.actions.exists() and TaskItem.objects.get().status == "cancelled"

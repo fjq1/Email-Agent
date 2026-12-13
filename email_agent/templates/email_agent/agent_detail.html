@@ -8,6 +8,7 @@
 <section>
 <blockquote>{{ task.instruction }}</blockquote>
 {% for input in task.inputs %}{% if input.answer %}<p>{{ input.question }}</p><blockquote>{{ input.answer }}</blockquote>{% elif input.kind == "scope" %}<p>调整检索范围 · {{ input.allow|yesno:"已同意,已拒绝" }}</p>{% endif %}{% endfor %}
+{% if links %}<p class="notice">本次处理关联了{% if draft_count %} {{ draft_count }} 封邮件草稿{% endif %}{% if draft_count and task_count %}、{% endif %}{% if task_count %} {{ task_count }} 项待办建议{% endif %}。<a href="#proposals">查看审核与执行状态</a></p>{% endif %}
 {% if task.result.answer %}<pre class="mail-body">{{ task.result.answer }}</pre>{% endif %}
 {% if task.result.validation_error %}<p class="warning">{{ task.result.validation_error }}</p>{% endif %}
 {% for item in answer_items %}
@@ -43,14 +44,17 @@
 {% for name,id in analyses %}<a href="{% url 'mail_analysis' id %}">{{ name }} · 查看分析与证据</a> {% endfor %}
 <details><summary>处理记录 · {{ task.usage.tools|default:0 }} 次工具调用</summary>
 <p>模型请求 {{ task.usage.models|default:0 }} 次 · 已记录 {{ task.usage.total_tokens|default:0 }} tokens{% if task.usage.incomplete %}（统计不完整）{% endif %}</p>
-{% for call in calls %}<p>{{ call.created_at|date:"H:i:s" }} · {{ call.tool|agent_tool_label }} · {{ call.status|agent_call_label }}</p>{% endfor %}</details>
+{% for call in calls %}<p>{{ call.created_at|date:"H:i:s" }} · {{ call.tool|agent_tool_label }} · {% if call.result.reused %}复用已有建议{% else %}{{ call.status|agent_call_label }}{% endif %}</p>{% endfor %}</details>
 </section>
 {% if links %}
-<section><h2>处理建议</h2><p class="notice">任务完成后仍需审核。仅执行你明确选中并确认的版本。</p>
+<section id="proposals"><h2>处理建议</h2><p class="notice">任务完成后仍需审核。仅执行你明确选中并确认的版本。</p>
 <form method="post" action="{% url 'agent_act' task.id 'approve' %}">{% csrf_token %}<input type="hidden" name="version" value="{{ task.version }}">
 {% for row in links %}{% with p=row.proposal %}
 <article class="mail-card">
-<h3><a href="{% url 'action_review' p.id %}">{{ p.get_kind_display }} · 第 {{ p.version }} 版</a> · {{ p.review_state|review_label }}</h3>
+<div class="section-header">
+<h3>{{ p.get_kind_display }} · 第 {{ p.version }} 版 · {{ p.review_state|review_label }}</h3>
+<a class="button-link" href="{% url 'action_review' p.id %}">{% if p.review_state == "pending" %}查看与修改{% else %}查看详情{% endif %}</a>
+</div>
 {% if p.analysis_id %}<p><a href="{% url 'mail_analysis' p.analysis_id %}">查看建议依据</a></p>{% endif %}
 {% if row.reused %}<p class="warning">保留了已有建议和人工修改，请核对。</p>{% endif %}
 {% if row.stale %}<p class="warning">内容已更新，旧版本的确认不会应用到新版本。</p>{% endif %}

@@ -25,7 +25,7 @@ def observations(task):
                     evidence[f"{ref}_{field}"] = value[:600].strip()
             if row.get("read") and ref not in seen:
                 seen.add(ref)
-                data = body_data(resolve(task, ref, body=True))
+                data = body_data(resolve(task, ref, body=True), task.timezone_name)
                 body = data.pop("body")
                 row.update(data)
                 remaining = allowance

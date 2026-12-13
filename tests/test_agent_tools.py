@@ -3,7 +3,7 @@ import uuid
 import pytest
 from django.core.exceptions import ValidationError
 
-from email_agent.agent.policy import Budget, Scope, ScopeRequired, StopTask
+from email_agent.agent.policy import Budget, Scope, ScopeRequired
 from email_agent.agent.tools import definitions, dispatch
 from email_agent.models import EmailMessage
 from email_agent.services import mailboxes
@@ -44,6 +44,14 @@ def test_tools_replay_scope_and_digest(task, monkeypatch, provider):
     assert "error" in dispatch(task, budget, "b", "read_emails", {"refs": ["mail_2"]})
     assert dispatch(task, budget, "c", "read_emails", {"refs": ["mail_1"]})["messages"][0]["read"]
     assert task.usage["read"] == 1
+    assert "propose_task" not in {entry["name"] for entry in definitions(task)}
+    assert "error" in dispatch(
+        task,
+        budget,
+        "no-task",
+        "propose_task",
+        {"ref": "mail_1", "title": "未授权", "description": "未授权", "sources": ["mail_1_p1"]},
+    )
     assert "error" in dispatch(task, budget, "d", "search_emails", {"mailbox": "evil"})
     assert "error" in dispatch(task, budget, "e", "send_email", {})
     with pytest.raises(ScopeRequired):
@@ -51,14 +59,6 @@ def test_tools_replay_scope_and_digest(task, monkeypatch, provider):
     with pytest.raises(ValidationError):
         dispatch(task, budget, "a", "search_emails", {"sender": "changed"})
     assert len(requests) == 1
-
-
-def test_repeat_limit(task):
-    budget = Budget(task)
-    for i in range(2):
-        dispatch(task, budget, str(i), "read_emails", {"refs": ["mail_9"]})
-    with pytest.raises(StopTask):
-        dispatch(task, budget, "3", "read_emails", {"refs": ["mail_9"]})
 
 
 def test_thread_skips_out_of_scope_message_before_body_fetch(task, monkeypatch):

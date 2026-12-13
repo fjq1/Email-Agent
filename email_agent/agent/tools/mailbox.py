@@ -3,6 +3,7 @@
 from django.conf import settings
 from django.core.exceptions import ValidationError
 
+from email_agent.intelligence.understanding import local_dates
 from email_agent.models import EmailMessage, TaskItem
 from email_agent.services import mailboxes
 from email_agent.services.content import fingerprint, message_digest
@@ -45,12 +46,12 @@ def describe(task, msg, *, body=False):
     }
 
 
-def body_data(msg):
+def body_data(msg, zone):
     limit = min(settings.MAIL_ANALYSIS_MAX_CHARS, 24000)
     return {
         "body": msg.body_text[:limit],
         "truncated": msg.body_truncated or len(msg.body_text) > limit,
-        "sent_at": msg.sent_at.isoformat() if msg.sent_at else None,
+        **local_dates(msg, zone),
         "attachments": [
             {"name": a.get("name", "")[:200], "size": a.get("size")} for a in msg.attachments[:20]
         ],

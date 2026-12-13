@@ -367,3 +367,22 @@ def test_agent_search_read_analyze_suggest_then_approve_task(
         response.url + "approve/", {"version": task.version, "action_ids": [task.actions.get().pk]}
     )
     assert TaskItem.objects.get().title == "提交季度报告" and len(calls) == 5
+
+
+@pytest.mark.parametrize(
+    ("timestamp", "expected"), [("2026-12-13T01:55:00+00:00", "2026-12-13"), (None, None)]
+)
+def test_relative_day_uses_local_receipt_if_sent_time_missing(email, timestamp, expected):
+    email.sent_at = None
+    email.received_at = datetime.fromisoformat(timestamp) if timestamp else None
+    email.body_text = BODY.replace("2026年11月5日", "明天")
+    snapshot = source_snapshot(email, "America/New_York")
+    data = json.loads(
+        json.dumps(sample_result(), ensure_ascii=False).replace("2026年11月5日", "明天")
+    )
+    deadline = data["tasks"][0]["deadline"]
+    deadline.update(timezone=None, date="2026-12-14")
+    resolved = ground_result(MailUnderstanding.model_validate(data), snapshot)["tasks"][0][
+        "deadline"
+    ]
+    assert resolved["date"] == expected and resolved["inferred"]

@@ -12,6 +12,7 @@ from email_agent.intelligence.models import mail_model_extra_body
 from email_agent.intelligence.understanding import (
     PROMPT_VERSION,
     UnderstandingError,
+    local_dates,
     understand_mail,
 )
 from email_agent.models import AgentRun, AnalysisResult, EmailMessage, TaskCandidate, TaskSource
@@ -54,6 +55,7 @@ def source_snapshot(message, timezone_name, *, preferences=None, processing_opti
         "sent_at": message.sent_at.isoformat() if message.sent_at else None,
         "received_at": message.received_at.isoformat() if message.received_at else None,
         "interpretation_timezone": timezone_name,
+        **local_dates(message, timezone_name),
         "body_text": message.body_text[:limit],
         "truncated": message.body_truncated or len(message.body_text) > limit,
         "attachments": message.attachments,
@@ -123,7 +125,7 @@ def analyze_message(
 
 
 @transaction.atomic
-def save_agent_finding(task, ref, result, *, use_signature):
+def save_agent_finding(task, ref, result, *, use_signature, origin=None):
     """记录主模型已提取的建议，复用审核来源和候选去重，不启动单封分析。"""
     from email_agent.intelligence.drafting import signed_body
     from email_agent.intelligence.understanding import ground_result
@@ -150,7 +152,13 @@ def save_agent_finding(task, ref, result, *, use_signature):
         raise ValidationError(str(exc)) from None
     if draft := payload.get("reply_draft"):
         draft["body"] = signed_body(draft["body"], task.preference_snapshot, use_signature)
-    key = fingerprint(["agent-finding-v1", str(task.pk), str(message.pk), snapshot, payload])
+    if origin:
+        # Anchor a task to the original mail and passage, independent of generated wording.
+        anchor = fingerprint([str(message.pk), entry["digest"], origin])
+        snapshot["processing_request"]["origin"] = anchor
+        key = fingerprint(["agent-task", str(task.pk), anchor])
+    else:
+        key = fingerprint(["agent-finding-v1", str(task.pk), str(message.pk), snapshot, payload])
     existing = AnalysisResult.objects.filter(input_key=key).first()
     if existing:
         return existing
@@ -312,6 +320,22 @@ def store_candidates(analysis):
             ).first()
             if legacy and _identity(legacy.details) == _identity(item):
                 key = legacy.dedupe_key
+            origin = analysis.source_snapshot.get("processing_request", {}).get("origin")
+            if origin:
+                sources = TaskSource.objects.filter(analysis__message_id=analysis.message_id)
+                previous = (
+                    sources.filter(analysis__source_snapshot__processing_request__origin=origin)
+                    .select_related("candidate")
+                    .first()
+                )
+                if previous:
+                    key = previous.candidate.dedupe_key
+                elif sources.filter(
+                    candidate__dedupe_key=key,
+                    analysis__source_snapshot__processing_request__origin__isnull=False,
+                ).exists():
+                    # A different action in this message may have the same title and owner.
+                    key = origin
             candidate, created = TaskCandidate.objects.get_or_create(
                 dedupe_key=key,
                 defaults={

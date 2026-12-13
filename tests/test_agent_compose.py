@@ -206,7 +206,12 @@ def test_provider_selector_saves_per_user_and_rejects_missing_configuration(
 
 
 @pytest.mark.parametrize(
-    "provider,model_provider", [("gmail", "bailian"), ("outlook", "deepseek"), ("gmail", "openai")]
+    "provider,model_provider,receipt",
+    [
+        ("gmail", "bailian", {}),
+        ("outlook", "deepseek", {"items": [{"text": "已准备草稿，请审核。", "sources": []}]}),
+        ("gmail", "openai", {"items": [{"text": "已准备草稿，请审核。", "sources": ["draft_1"]}]}),
+    ],
 )
 def test_agent_compose_conversation_then_explicit_send(
     client,
@@ -216,6 +221,7 @@ def test_agent_compose_conversation_then_explicit_send(
     mail_api,
     provider,
     model_provider,
+    receipt,
     django_user_model,
     settings,
 ):
@@ -243,7 +249,7 @@ def test_agent_compose_conversation_then_explicit_send(
                     "body": "你好，希望与你讨论项目。",
                 },
             },
-            {"kind": "answer", "text": "已准备草稿，请审核。"},
+            {"kind": "answer", **receipt},
             {
                 "subject": "项目讨论邀请",
                 "body": "你好，方便时一起讨论项目吗？",
@@ -269,17 +275,22 @@ def test_agent_compose_conversation_then_explicit_send(
         "instruction": "向 recipient@example.com 发一封邮件，邀请讨论项目。",
         "submission_key": uuid.uuid4(),
     }
-    assert client.post(reverse("agent"), data, follow=True).status_code == 200
+    response = client.post(reverse("agent"), data, follow=True)
+    assert response.status_code == 200
     task = AgentTask.objects.get()
     assert task.provider == model_provider
     assert task.model_name == settings.MODEL_PROVIDERS[model_provider]["model"]
     proposal = task.actions.get().proposal
+    html = response.content.decode()
+    review_url = reverse("action_review", args=[proposal.id])
+    assert f'href="{review_url}">查看与修改</a>' in html
+    assert "1 封邮件草稿" in html and "已准备草稿，请审核。" not in html and "draft_1" not in html
     assert proposal.kind == "send_email" and proposal.analysis_id is None
     assert proposal.mailbox_id == mailbox.id and task.run.status == "succeeded"
     assert not AnalysisResult.objects.exists() and not mail_api
     assert client.post(reverse("agent"), data).status_code == 302
     assert len(model_api[0]) == 3
-    page = client.get(reverse("action_review", args=[proposal.id]))
+    page = client.get(review_url)
     assert "新邮件审核" in page.content.decode() and "让助理修改草稿" in page.content.decode()
     # 改变用户的新任务默认值，当前草稿的后续对话仍必须使用初稿平台。
     save_preference(owner, key="model_provider", value="bailian", expected_version=1)

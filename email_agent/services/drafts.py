@@ -37,7 +37,7 @@ def draft_excerpt(content, signature):
 
 
 def prepare_new_proposal(task, draft_id, content):
-    """按任务和收件人复用本地草稿，首次内容由 Agent 直接提供。"""
+    """按任务、收件人和初稿内容复用本地草稿，首次内容由 Agent 直接提供。"""
     owner = task.run.owner
     instruction = task.goal
     with transaction.atomic():

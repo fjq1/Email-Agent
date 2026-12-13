@@ -79,6 +79,7 @@ def detail(request, task_id):
         row.dependencies = [
             by_id[pk] for pk in proposal.content.get("dependencies", []) if pk in by_id
         ]
+    draft_count = sum(row.proposal.is_email for row in links)
     saved = {
         p.key: p for p in UserPreference.objects.filter(owner=request.user, mailbox=task.mailbox)
     }
@@ -112,6 +113,8 @@ def detail(request, task_id):
             "answer_items": task.result.get("items", []),
             "run": task.run,
             "links": links,
+            "draft_count": draft_count,
+            "task_count": len(links) - draft_count,
             "suggestions": suggestions,
             "pending": pending and task.run.status in ("succeeded", "partial"),
             "finished": task.run.status in ("succeeded", "partial")
@@ -120,7 +123,7 @@ def detail(request, task_id):
             in ("pending", "running", "waiting_input", "paused", "failed"),
             "can_approve": any(row.selectable for row in links),
             "found": found,
-            "calls": task.calls.only("tool", "status", "created_at"),
+            "calls": task.calls.only("tool", "status", "created_at", "result"),
             "analyses": task.context.get("analyses", {}).items(),
         },
     )

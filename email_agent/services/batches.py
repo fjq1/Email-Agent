@@ -7,8 +7,6 @@ from email_agent.models import ActionExecution
 
 from .reviews import check_approvable, decide_proposal
 
-CHUNK_SIZE = 2
-
 
 def selected_rows(queryset, ids):
     try:
@@ -54,9 +52,10 @@ def dispatch_batch(task, owner):
     actions = {
         row.pk: row for row in task.actions.select_related("proposal").filter(dispatched_at=None)
     }
-    remaining = [entry for entry in task.approved_manifest if entry["action_id"] in actions]
-    for entry in remaining[:CHUNK_SIZE]:
-        item = actions[entry["action_id"]]
+    for entry in task.approved_manifest:
+        item = actions.get(entry["action_id"])
+        if item is None:
+            continue
         try:
             if (
                 str(item.proposal_id) != entry["proposal_id"]

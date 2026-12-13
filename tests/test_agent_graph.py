@@ -115,7 +115,7 @@ def test_scope_change_requires_confirmation(owner, scenario, monkeypatch, allow)
 def test_cancel_and_budget(owner, scenario, monkeypatch):
     monkeypatch.setattr(nodes, "decide", lambda *a: tool("read_emails", refs=["mail_1"]))
     task = advance_task(owner, scenario.id, 1)
-    assert task.run.status == "partial" and task.usage["tools"] == 2
+    assert task.run.status == "partial" and task.usage["tools"] == 3
     other, _ = create_task(
         owner, mailbox=task.mailbox, instruction="stop", submission_key=uuid.uuid4()
     )
@@ -314,3 +314,174 @@ def test_invalid_citations_explain_retry_and_show_only_verified_excerpt(
     assert task.run.status == "partial" and "无效证据编号" in feedback[-1]
     assert task.result["sources"][0]["quote"] == "Thursday"
     assert "unsupported claim" not in str(task.result)
+
+
+def test_compound_drafts_and_todo_after_resume(
+    owner, scenario, monkeypatch, client, review_mail_api
+):
+    from datetime import datetime
+
+    from email_agent.agent.policy import PauseTask
+    from email_agent.agent.tools import definitions
+    from email_agent.models import ActionExecution, TaskItem
+
+    address = "friend@example.org"
+    scenario.mailbox.can_send = True
+    scenario.mailbox.save()
+    scenario.timezone_name = "America/New_York"
+    scenario.instruction = (
+        f"向 {address} 发两封邮件，内容分别为1和2，再查看最近五封来信有没有待办事项"
+    )
+    scenario.save()
+    # The scope model omitted task. Only already-read mail can support a local suggestion.
+    monkeypatch.setattr(
+        nodes,
+        "initial_scope",
+        lambda _: Scope(capabilities=["compose", "mail"]).model_dump(mode="json"),
+    )
+    messages = [
+        EmailMessage.objects.create(
+            mailbox=scenario.mailbox,
+            provider_message_id=f"lib-{i}",
+            body_loaded=True,
+            sent_at=datetime.fromisoformat("2026-12-13T01:55:00+00:00"),
+            body_text=["明天下午两点来一下图书馆", "后天下午三点来教室"][i]
+            if i < 2
+            else "Newsletter",
+        )
+        for i in range(5)
+    ]
+    mailbox_tools.mailboxes.search_messages.return_value = (messages, "")
+    mailbox_tools.mailboxes.read_message.side_effect = messages
+    drafts = [tool("propose_email", to=[address], subject="问候", body=body) for body in ("1", "2")]
+    read = tool("read_emails", refs=[f"mail_{i}" for i in range(1, 6)])
+    steps = iter(
+        [
+            *drafts,
+            tool("search_emails"),
+            read,
+            PauseTask(),
+            *drafts,
+            tool(
+                "propose_task",
+                ref="mail_1",
+                sources=["mail_1_p1"],
+                title="去图书馆",
+                description="明天下午两点去图书馆",
+                deadline_raw="明天下午两点",
+                due_date="2026-12-14",
+                due_time="14:00",
+            ),
+            tool(
+                "propose_task",
+                ref="mail_2",
+                sources=["mail_2_p1"],
+                title="去教室",
+                description="上课",
+                deadline_raw="后天下午三点",
+                due_date="2026-12-15",
+                due_time="15:00",
+            ),
+            tool(
+                "propose_task",
+                ref="mail_1",
+                sources=["mail_1_p1"],
+                title="去图书馆一趟",
+                description="变更措辞",
+                owner="Alice",
+            ),
+            tool(
+                "propose_task",
+                ref="mail_2",
+                sources=["mail_2_p1"],
+                title="去教室一趟",
+                description="变更措辞",
+                owner="Bob",
+            ),
+            dict(
+                kind="answer",
+                text="已发送邮件",
+                items=[
+                    {"text": "已起草两封邮件", "sources": []},
+                    {"text": "已生成待办", "sources": ["action_1"]},
+                    {"text": "明天下午两点去图书馆", "sources": ["mail_1_p1"]},
+                ],
+            ),
+        ]
+    )
+
+    def decide(task, state, budget):
+        step = next(steps)
+        if isinstance(step, PauseTask):
+            raise step
+        if step.get("name") == "propose_task":
+            assert "propose_task" in {tool["name"] for tool in definitions(task)}
+            if len(state["progress"]["proposals"]) == 2:
+                assert "已成功" in state["feedback"]
+        return step
+
+    monkeypatch.setattr(nodes, "decide", decide)
+    task = advance_task(owner, scenario.id, 1)
+    assert task.run.status == "paused"
+    calls = task.calls.filter(tool="propose_email")
+    assert len({c.result["proposal_ref"] for c in calls}) == 2
+    assert [c.result["preview"] for c in calls] == ["1", "2"]
+    task = advance_task(owner, task.id, task.version, "continue")
+    assert task.run.status == "succeeded" and task.usage["tools"] == 6
+    assert task.usage["read"] == 5 and mailbox_tools.mailboxes.read_message.call_count == 5
+    assert list(
+        task.actions.filter(proposal__kind="send_email").values_list(
+            "proposal__content__body", flat=True
+        )
+    ) == ["1", "2"]
+    assert task.actions.filter(proposal__review_state="pending").count() == 4
+    assert not ActionExecution.objects.exists() and not TaskItem.objects.exists()
+    assert task.result["sources"][0]["quote"] == messages[0].body_text
+    assert not task.result["answer"] and len(task.result["items"]) == 1
+    client.force_login(owner)
+    page = client.get(f"/agent/tasks/{task.pk}/").content.decode()
+    assert "2 封邮件草稿" in page and "2 项待办建议" in page
+    assert "已发送邮件" not in page and page.count("查看与修改") == 4
+    assert list(
+        task.actions.filter(proposal__kind="create_task").values_list(
+            "proposal__content__due_date", flat=True
+        )
+    ) == ["2026-12-13", "2026-12-14"]
+    client.post(
+        f"/agent/tasks/{task.pk}/approve/",
+        {"version": task.version, "action_ids": list(task.actions.values_list("pk", flat=True))},
+    )
+    assert len(review_mail_api[0]) == TaskItem.objects.count() == 2
+    assert task.actions.filter(dispatched_at__isnull=False).count() == 4
+
+
+@pytest.mark.parametrize("reason", ["budget", "stalled"])
+def test_final_request_has_no_tools_and_keeps_verified_summary(
+    owner, scenario, monkeypatch, reason
+):
+    from email_agent.agent.policy import MAX_MODELS
+    from email_agent.agent.state import Answer
+    from email_agent.intelligence.structured import meter
+
+    scenario.protocol = "json"
+    if reason == "budget":
+        scenario.usage = {"models": MAX_MODELS - 2}
+    scenario.save()
+    requests = []
+
+    def model(provider, schema, prompt, payload):
+        meter.get().reserve_model()
+        requests.append(payload)
+        if payload["final_only"]:
+            assert schema is Answer and not payload["tools"]
+            assert payload["progress"]["found"] == ["mail_1"]
+            return schema(text="会议通知", sources=["mail_1_subject"]), {}
+        assert payload["tools"] and len(requests) < 6
+        return schema(**tool("search_emails", keywords=[str(len(requests))])), {}
+
+    monkeypatch.setattr(nodes, "invoke", model)
+    task = advance_task(owner, scenario.pk, 1)
+    assert task.run.status == "partial" and task.result["reason"] == reason
+    assert task.result["answer"] == "会议通知" and task.result["sources"][0]["quote"] == "Meeting"
+    assert task.usage["models"] == (MAX_MODELS if reason == "budget" else 5)
+    assert task.usage["tools"] == len(requests) - 1

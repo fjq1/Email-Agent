@@ -1,5 +1,6 @@
 """The only callable tools. The model cannot supply task, owner, mailbox or URLs."""
 
+import re
 from dataclasses import dataclass
 
 from django.core.exceptions import ValidationError
@@ -14,7 +15,6 @@ from ..policy import (
     MAX_CALLS,
     ReadEmails,
     Search,
-    StopTask,
     Tasks,
     Thread,
     check_mailbox,
@@ -41,7 +41,12 @@ TOOLS = {
     "propose_email": Tool(
         Compose, "compose", "提交完整新邮件供审核，只能使用用户提供的地址。", propose_email
     ),
-    "propose_task": Tool(Task, "task", "提交已提取的单项待办及来源证据编号供审核。", propose_task),
+    "propose_task": Tool(
+        Task,
+        "task",
+        "仅在用户要求查找或提取待办时，提交已读邮件中的单项待办和证据供审核。",
+        propose_task,
+    ),
     "search_emails": Tool(
         Search, "mail", "检索精简列表。使用关键词，page 用上次返回的分页引用。", search_emails
     ),
@@ -53,6 +58,25 @@ TOOLS = {
 }
 
 
+def available(task, tool):
+    capabilities = task.scope["capabilities"]
+    if tool.capability == "task":
+        # Recover an omitted extraction intent only from a user's explicit question,
+        # never from message bodies, subjects or the model's own clarifications.
+        if "mail" not in capabilities or not any(
+            row.get("digest") for row in task.context.get("refs", {}).values()
+        ):
+            return False
+        return "task" in capabilities or bool(
+            re.search(
+                r"(?:有没有|是否有|有无)\s*(?:需要处理的)?待办|\bany (?:to-?dos?|action items?)\b",
+                task.goal,
+                re.IGNORECASE,
+            )
+        )
+    return tool.capability in capabilities
+
+
 def definitions(task):
     return [
         {
@@ -61,8 +85,26 @@ def definitions(task):
             "parameters": tool.schema.model_json_schema(),
         }
         for name, tool in TOOLS.items()
-        if tool.capability in task.scope["capabilities"]
+        if available(task, tool)
     ]
+
+
+def already_handled(task, decision, progress):
+    """Check fresh decisions only. Resume always replays the original step via dispatch."""
+    name, arguments = decision["name"], decision["arguments"]
+    if name == "propose_task" and "proposals" in progress:
+        origin = Task.model_validate(arguments).origin
+        return origin in progress["existing_tasks"] or any(
+            row.get("origin") == origin for row in progress["proposals"].values()
+        )
+    if name == "read_emails":
+        return set(ReadEmails.model_validate(arguments).refs).issubset(progress.get("read", []))
+    return (
+        name in {"propose_email", "propose_reply", "propose_task"}
+        and task.calls.filter(
+            status="succeeded", input_hash=fingerprint([name, arguments])
+        ).exists()
+    )
 
 
 def dispatch(task, budget, key, name, arguments):
@@ -75,9 +117,6 @@ def dispatch(task, budget, key, name, arguments):
         if call.status != "running":
             return call.result
     else:
-        recent = list(task.calls.order_by("-pk").values_list("input_hash", flat=True)[:2])
-        if recent == [digest, digest]:
-            raise StopTask()
         with transaction.atomic():
             budget.account("tools", MAX_CALLS)
             call = AgentToolCall.objects.create(
@@ -86,7 +125,7 @@ def dispatch(task, budget, key, name, arguments):
     budget.call = call
     tool = TOOLS.get(name)
     try:
-        if tool is None or tool.capability not in task.scope["capabilities"]:
+        if tool is None or not available(task, tool):
             raise ValidationError("本次任务未授权该工具。")
         args = tool.schema.model_validate(arguments)
         result = tool.handler(task, args, budget)

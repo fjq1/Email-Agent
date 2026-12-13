@@ -10,7 +10,7 @@ from email_agent.intelligence.structured import InvalidOutput
 from . import nodes
 from .policy import MAX_CALLS, MAX_MODELS, PauseTask, ScopeRequired, StopTask
 from .state import Decision, State
-from .tools import definitions, dispatch
+from .tools import already_handled, definitions, dispatch
 from .tools.evidence import citations
 
 
@@ -72,18 +72,31 @@ def build_graph(task, budget, saver):
             return wait("question", task.scope["question"], "initialize")
         if not task.scope["capabilities"] and task.scope["preferences"]:
             return finish({"answer": "已整理偏好建议，确认后才会保存。"})
-        return {"route": "decide"}
+        return {"route": "decide", "progress": nodes.progress(task)}
 
     def decide(state):
         if task.usage.get("models", 0) >= MAX_MODELS:
             return partial()
         try:
-            decision = nodes.decide(task, state, budget)
+            final_only = (
+                task.usage.get("models", 0) >= MAX_MODELS - 1
+                or task.usage.get("tools", 0) >= MAX_CALLS
+                or state.get("stalled", 0) >= 3
+            )
+            decision = nodes.decide(task, {**state, "final_only": final_only}, budget)
+            if final_only and decision["kind"] != "answer":
+                return partial()
             if decision["kind"] == "tool":
                 if len(nodes.encode(decision)) > 30000:
                     raise ValidationError("参数过长。")
-                if task.usage.get("tools", 0) >= MAX_CALLS:
-                    return partial()
+                name = decision["name"]
+                if already_handled(task, decision, state.get("progress", {})):
+                    return {
+                        "route": "decide",
+                        "last": {},
+                        "stalled": state.get("stalled", 0) + 1,
+                        "feedback": f"{name} 的相同请求已成功，请使用已有结果，继续其他要求或结束。",
+                    }
                 return {
                     "route": "execute",
                     "pending": decision,
@@ -95,7 +108,14 @@ def build_graph(task, budget, saver):
                 return wait("question", parsed.text[:500], "decide")
             if parsed.kind != "answer":
                 raise ValidationError("请提供有效问题。")
-            return finish(nodes.checked_answer(task, parsed))
+            result = nodes.checked_answer(task, parsed)
+            if final_only:
+                result["reason"] = "stalled" if state.get("stalled", 0) >= 3 else "budget"
+                result["uncertainties"].append(
+                    "已停止进一步调用工具，请核对以下处理范围和已完成事项。"
+                )
+                return finish(result, "partial")
+            return finish(result)
         except (SchemaError, InvalidOutput, ValidationError) as exc:
             reason = "请按 Schema 返回一个有效 JSON 对象，sources 为证据编号字符串数组。"
             if isinstance(exc, ValidationError):
@@ -103,7 +123,11 @@ def build_graph(task, budget, saver):
             elif isinstance(exc, SchemaError):
                 error = exc.errors(include_input=False)[0]
                 reason += f" 错误字段 {str(error['loc'])[:80]} ({error['type']})"
-            if state.get("correcting") or state.get("feedback") == "retry":
+            if (
+                task.usage.get("models", 0) >= MAX_MODELS
+                or state.get("correcting")
+                or state.get("feedback") == "retry"
+            ):
                 return partial("unverified", reason)
             return {
                 "route": "decide",
@@ -128,7 +152,17 @@ def build_graph(task, budget, saver):
                 "args": request["arguments"],
                 "id": request.get("id") or f"call_{step}",
             }
-        return {"route": "decide", "step": step, "pending": {}, "last": last}
+        progress = nodes.progress(task)
+        stalled = state.get("stalled", 0) + 1 if progress == state.get("progress") else 0
+        return {
+            "route": "decide",
+            "step": step,
+            "pending": {},
+            "last": last,
+            "progress": progress,
+            "stalled": stalled,
+            "feedback": "本次没有新增结果，请只处理剩余要求或直接总结。" if stalled else "",
+        }
 
     def receive(state):
         pending = state["wait"]
@@ -157,7 +191,11 @@ def build_graph(task, budget, saver):
         elif after == "initialize":
             task.scope = {}
             task.save(update_fields=["scope"])
-        return {"route": after, "wait": {}}
+        return {
+            "route": after,
+            "wait": {},
+            **({"stalled": 0} if pending["kind"] != "pause" else {}),
+        }
 
     builder = StateGraph(State)
     builder.add_edge(START, "initialize")

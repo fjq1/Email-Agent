@@ -12,7 +12,7 @@ from email_agent.services.preferences import validate_preference
 
 from . import prompts
 from .policy import Scope
-from .state import Decision
+from .state import Answer, Decision
 from .tools import definitions
 from .tools.evidence import citations, observations
 
@@ -46,8 +46,34 @@ def initial_scope(task):
     return parsed.model_dump(mode="json")
 
 
+def progress(task):
+    refs = task.context.get("refs", {})
+    proposals = {}
+    existing = {}
+    listed = []
+    for row in task.calls.filter(status="succeeded").values_list("result", flat=True):
+        if "tasks" in row:
+            listed = row["tasks"]
+        if key := row.get("proposal_ref"):
+            proposals[key] = {
+                k: row[k]
+                for k in ("kind", "title", "ref", "origin", "due_date", "review")
+                if k in row
+            }
+        elif row.get("already_created") and row.get("origin"):
+            existing[row["origin"]] = row
+    return {
+        "found": list(refs),
+        "read": [ref for ref, data in refs.items() if data.get("digest")],
+        "proposals": proposals,
+        "existing_tasks": existing,
+        "listed_tasks": listed,
+    }
+
+
 def decide(task, state, budget):
-    tools = definitions(task)
+    final = state.get("final_only", False)
+    tools = [] if final else definitions(task)
     history = observations(task)
     protocol = task.protocol == "native" and bool(tools)
     payload = {
@@ -55,6 +81,8 @@ def decide(task, state, budget):
         "inputs": [{k: v for k, v in row.items() if k != "interrupt"} for row in task.inputs],
         "scope": {k: v for k, v in task.scope.items() if k != "preferences"},
         "usage": task.usage,
+        "progress": state.get("progress", {}),
+        "final_only": final,
         "feedback": state.get("feedback", ""),
         "style": {
             **{
@@ -70,7 +98,9 @@ def decide(task, state, budget):
     }
     if not protocol:
         payload.update(tools=tools, observations=history)
-        value, _ = invoke(task.provider, Decision, prompts.DECIDE, payload)
+        schema = Answer if final else Decision
+        prompt = prompts.FINAL if final else prompts.DECIDE
+        value, _ = invoke(task.provider, schema, prompt, payload)
         return value.model_dump(mode="json")
     last = state.get("last")
     latest = (
@@ -108,24 +138,48 @@ def decide(task, state, budget):
 
 
 def checked_answer(task, decision):
+    capabilities = set(task.scope["capabilities"])
     completed = set(task.calls.filter(status="succeeded").values_list("tool", flat=True))
     for capability, tool in (
         ("mail", "search_emails"),
         ("tasks", "list_tasks"),
         ("compose", "propose_email"),
     ):
-        if capability in task.scope["capabilities"] and tool not in completed:
+        if capability in capabilities and tool not in completed:
             raise ValidationError("请求缺少已完成的工具结果。")
-    source_ids = decision.sources + [key for item in decision.items for key in item.sources]
-    if not (decision.text or decision.items) or (task.context.get("refs") and not source_ids):
-        raise ValidationError("请提供答案和 evidence 中的证据编号。")
-    sources = citations(task, source_ids)
-    items = [
-        {"text": item.text, "sources": list(dict.fromkeys(item.sources))} for item in decision.items
-    ]
+    # Receipts are rendered from linked proposals, including on partial runs.
+    has_proposals = task.actions.exists()
+
+    def evidence_ids(keys):
+        # Legacy responses may attach draft/action identifiers to receipts.
+        return list(
+            dict.fromkeys(key for key in keys if not has_proposals or key.startswith("mail_"))
+        )
+
+    items = []
+    answer = decision.text
+    source_ids = evidence_ids(decision.sources)
+    if capabilities == {"compose"}:
+        answer = ""
+        source_ids = []
+    else:
+        for item in decision.items:
+            keys = evidence_ids(item.sources)
+            if not keys:
+                if has_proposals:
+                    continue
+                raise ValidationError("每条邮件结论都需提供对应的 evidence 证据编号。")
+            items.append({"text": item.text, "sources": keys})
+            source_ids.extend(keys)
+        if has_proposals and not evidence_ids(decision.sources) and items:
+            answer = ""
+        if task.context.get("refs") and not (source_ids and (answer or items)):
+            raise ValidationError("请仅返回邮件分析和有效证据编号，草稿与待办进度由程序展示。")
+        if not (answer or items or has_proposals):
+            raise ValidationError("请提供查询结果。")
     return {
-        "answer": decision.text,
+        "answer": answer,
         "items": items,
-        "sources": list(sources.values()),
+        "sources": list(citations(task, source_ids).values()) if source_ids else [],
         "uncertainties": decision.uncertainties,
     }
