@@ -6,23 +6,21 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from pydantic import ValidationError as SchemaError
 
-from email_agent.intelligence.drafting import ComposeRequest
 from email_agent.models import AgentToolCall
 from email_agent.providers.base import MailError
 from email_agent.services.content import fingerprint
 
 from ..policy import (
     MAX_CALLS,
-    Reference,
+    ReadEmails,
     Search,
     StopTask,
     Tasks,
     Thread,
     check_mailbox,
 )
-from .analysis import analyze_email
-from .drafting import Candidate, propose_email, propose_reply, propose_task
-from .mailbox import list_tasks, read_email, read_thread, search_emails
+from .drafting import Compose, Reply, Task, propose_email, propose_reply, propose_task
+from .mailbox import list_tasks, read_emails, read_thread, search_emails
 
 
 @dataclass(frozen=True)
@@ -35,22 +33,22 @@ class Tool:
 
 TOOLS = {
     "propose_reply": Tool(
-        Reference, "reply", "为已分析邮件准备本地待审核回复，不能发送。", propose_reply
+        Reply,
+        "reply",
+        "提交已写好的回复、来源编号和证据编号供审核。收件人由程序确定。",
+        propose_reply,
     ),
     "propose_email": Tool(
-        ComposeRequest, "compose", "使用用户明确提供的地址和要求起草待审核新邮件。", propose_email
+        Compose, "compose", "提交完整新邮件供审核，只能使用用户提供的地址。", propose_email
     ),
-    "propose_task": Tool(
-        Candidate, "task", "选择已分析邮件的待办候选 index，提交审核。", propose_task
-    ),
+    "propose_task": Tool(Task, "task", "提交已提取的单项待办及来源证据编号供审核。", propose_task),
     "search_emails": Tool(
         Search, "mail", "检索精简列表。使用关键词，page 用上次返回的分页引用。", search_emails
     ),
-    "read_email": Tool(Reference, "mail", "用当前任务的 mail_N 引用阅读正文。", read_email),
-    "read_thread": Tool(Thread, "mail", "阅读来源所在会话的相关邮件。", read_thread),
-    "analyze_email": Tool(
-        Reference, "mail", "对已读邮件做证据分析，提取候选待办和回复建议。", analyze_email
+    "read_emails": Tool(
+        ReadEmails, "mail", "批量读取已检索的邮件正文与证据编号，单封也用 refs 数组。", read_emails
     ),
+    "read_thread": Tool(Thread, "mail", "阅读来源所在会话的相关邮件。", read_thread),
     "list_tasks": Tool(Tasks, "tasks", "查询当前邮箱相关的已有内部待办。", list_tasks),
 }
 
@@ -93,8 +91,11 @@ def dispatch(task, budget, key, name, arguments):
         args = tool.schema.model_validate(arguments)
         result = tool.handler(task, args, budget)
         call.status = "succeeded"
-    except SchemaError:
-        result = {"error": "参数无效，请根据工具定义修正。"}
+    except SchemaError as exc:
+        error = exc.errors(include_input=False)[0]
+        result = {
+            "error": f"参数校验失败 {str(error['loc'])[:80]} ({error['type']})，请根据工具定义修正。"
+        }
         call.status = "failed"
     except (MailError, ValidationError) as exc:
         result = {"error": exc.code if isinstance(exc, MailError) else " ".join(exc.messages)[:200]}

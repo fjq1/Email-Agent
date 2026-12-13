@@ -326,14 +326,21 @@ def test_agent_search_read_analyze_suggest_then_approve_task(
     outputs[:] = [
         {"capabilities": ["mail", "task"]},
         tool("search_emails", keywords=["季度报告"]),
-        tool("read_email", ref="mail_1"),
-        tool("analyze_email", ref="mail_1"),
-        sample_result(),
-        tool("propose_task", ref="mail_1", index=0),
+        tool("read_emails", refs=["mail_1"]),
+        tool(
+            "propose_task",
+            ref="mail_1",
+            sources=["mail_1_p1"],
+            title="提交季度报告",
+            description="提交报告",
+            deadline_raw="2026年11月5日",
+            due_date="2026-11-05",
+            dependencies=["先收到财务数据"],
+        ),
         {
             "kind": "answer",
             "text": "已准备待审核的报告事项。",
-            "sources": [{"ref": "mail_1", "quote": "提交季度报告"}],
+            "sources": ["mail_1_p1"],
         },
     ]
     client.force_login(owner)
@@ -350,16 +357,13 @@ def test_agent_search_read_analyze_suggest_then_approve_task(
         )
     task = AgentTask.objects.get()
     assert task.run.status == "succeeded", task.run.last_error_code
-    assert len(calls) == task.usage["models"] == 7 and task.usage["total_tokens"] == 1400
-    assert task.calls.count() == 4 and not TaskItem.objects.exists()
-    assert (
-        AnalysisResult.objects.get().source_snapshot["processing_request"]["instruction"]
-        == instruction
-    )
+    assert len(calls) == task.usage["models"] == 5 and task.usage["total_tokens"] == 1000
+    assert task.calls.count() == 3 and not TaskItem.objects.exists()
     request = AnalysisResult.objects.get().source_snapshot["processing_request"]
+    assert request["instruction"] == instruction
     assert request["capabilities"] == ["mail", "task"] and "action" not in request
     assert "提交季度报告" in client.get(response.url).content.decode()
     client.post(
         response.url + "approve/", {"version": task.version, "action_ids": [task.actions.get().pk]}
     )
-    assert TaskItem.objects.get().title == "提交季度报告" and len(calls) == 7
+    assert TaskItem.objects.get().title == "提交季度报告" and len(calls) == 5

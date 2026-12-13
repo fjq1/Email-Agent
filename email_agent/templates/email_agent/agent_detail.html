@@ -9,9 +9,14 @@
 <blockquote>{{ task.instruction }}</blockquote>
 {% for input in task.inputs %}{% if input.answer %}<p>{{ input.question }}</p><blockquote>{{ input.answer }}</blockquote>{% elif input.kind == "scope" %}<p>调整检索范围 · {{ input.allow|yesno:"已同意,已拒绝" }}</p>{% endif %}{% endfor %}
 {% if task.result.answer %}<pre class="mail-body">{{ task.result.answer }}</pre>{% endif %}
+{% if task.result.validation_error %}<p class="warning">{{ task.result.validation_error }}</p>{% endif %}
+{% for item in answer_items %}
+<article class="mail-card"><pre class="mail-body">{{ item.text }}</pre>
+{% for key in item.sources %}<a href="#evidence-{{ key }}">[{{ key }}]</a> {% endfor %}</article>
+{% endfor %}
 {% for issue in task.result.uncertainties %}<p class="warning">{{ issue }}</p>{% endfor %}
 {% for source in task.result.sources %}
-<article class="mail-card"><a href="{% url 'mailbox_message' task.mailbox_id source.message_id %}">{{ source.ref }} · {{ source.subject|default:"无主题" }}</a><blockquote>{{ source.quote }}</blockquote></article>
+<article class="mail-card" id="evidence-{{ source.id }}"><a href="{% url 'mailbox_message' task.mailbox_id source.message_id %}">{{ source.id|default:source.ref }} · {{ source.subject|default:"无主题" }}</a><blockquote>{{ source.quote }}</blockquote></article>
 {% endfor %}
 {% if run.status == 'cancelled' %}<p class="notice">已停止后续处理。之前的操作和审核记录仍保留。</p>{% endif %}
 {% if run.status == 'waiting_input' %}
@@ -46,6 +51,7 @@
 {% for row in links %}{% with p=row.proposal %}
 <article class="mail-card">
 <h3><a href="{% url 'action_review' p.id %}">{{ p.get_kind_display }} · 第 {{ p.version }} 版</a> · {{ p.review_state|review_label }}</h3>
+{% if p.analysis_id %}<p><a href="{% url 'mail_analysis' p.analysis_id %}">查看建议依据</a></p>{% endif %}
 {% if row.reused %}<p class="warning">保留了已有建议和人工修改，请核对。</p>{% endif %}
 {% if row.stale %}<p class="warning">内容已更新，旧版本的确认不会应用到新版本。</p>{% endif %}
 {% if p.is_email %}<p>发件人 {{ p.content.from }} · 收件人 {{ p.content.to|join:"，" }} · 抄送 {{ p.content.cc|join:"，"|default:"无" }}</p><h4>{{ p.content.subject }}</h4><pre class="mail-body">{{ p.content.body }}</pre>

@@ -47,9 +47,8 @@ def status_tone(value):
 def agent_tool_label(name):
     return {
         "search_emails": "检索邮件",
-        "read_email": "阅读正文",
+        "read_emails": "批量阅读正文",
         "read_thread": "阅读会话",
-        "analyze_email": "分析邮件",
         "list_tasks": "查询待办",
         "propose_reply": "起草回复",
         "propose_email": "起草新邮件",

@@ -8,7 +8,7 @@ from email_agent.services import mailboxes
 from email_agent.services.content import fingerprint, message_digest
 from email_agent.services.search import build_query
 
-from ..policy import MAX_SCAN, Reference, allowed, constrained_filters
+from ..policy import MAX_SCAN, ReadEmails, allowed, constrained_filters
 
 
 def resolve(task, ref, *, body=False):
@@ -112,17 +112,30 @@ def search_emails(task, args, budget):
     return collect(task, budget, emails, after, filters, "search", size)
 
 
-def read_email(task, args, budget):
-    msg = resolve(task, args.ref)
-    if not allowed(msg, task.scope["filters"], task.timezone_name):
+def read_emails(task, args, budget):
+    refs = list(dict.fromkeys(args.refs))
+    if len(refs) > task.scope["limit"]:
+        raise ValidationError("本批超出授权数量。")
+    # Validate the entire batch before accessing a provider.
+    messages = [resolve(task, ref) for ref in refs]
+    filters = task.scope["filters"]
+    if not all(allowed(msg, filters, task.timezone_name) for msg in messages):
         raise ValidationError("邮件不在授权范围内。")
-    if task.context["refs"][args.ref].get("digest"):
-        msg = resolve(task, args.ref, body=True)
-    else:
-        msg = mailboxes.read_message(task.mailbox_id, task.run.owner, msg.pk)
-    if not allowed(msg, task.scope["filters"], task.timezone_name):
-        raise ValidationError("邮件不在授权范围内。")
-    return {"messages": [describe(task, msg, body=True)]}
+    rows = []
+    for ref, msg in zip(refs, messages, strict=True):
+        budget.remaining()
+        if task.context["refs"][ref].get("digest"):
+            msg = resolve(task, ref, body=True)
+        else:
+            msg = mailboxes.read_message(task.mailbox_id, task.run.owner, msg.pk)
+            if str(msg.pk) != task.context["refs"][ref]["id"] or not allowed(
+                msg, filters, task.timezone_name
+            ):
+                raise ValidationError("邮件不在授权范围内。")
+        rows.append(describe(task, msg, body=True))
+        # A resumed batch can reuse completed reads even before the graph checkpoint.
+        task.save(update_fields=["context"])
+    return {"messages": rows}
 
 
 def read_thread(task, args, budget):
@@ -146,8 +159,9 @@ def read_thread(task, args, budget):
         raise ValidationError("返回的会话不匹配。")
     result = collect(task, budget, emails, after, filters, kind, size)
     # Request bodies only for matching messages that fit the user's limit.
-    for row in result["messages"]:
-        row.update(read_email(task, Reference(ref=row["ref"]), budget)["messages"][0])
+    if result["messages"]:
+        batch = ReadEmails(refs=[row["ref"] for row in result["messages"]])
+        result.update(read_emails(task, batch, budget))
     return result
 
 

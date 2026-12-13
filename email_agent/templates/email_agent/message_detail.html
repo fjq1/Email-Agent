@@ -37,7 +37,7 @@
       {% else %}<p>请先成功读取正文再分析。</p>{% endif %}
       <details><summary>分析范围与数据使用</summary><p>分析将把当前邮件文本和附件元信息发送给所选模型。只分析这封邮件，相同输入会复用已有结果。</p><p>日期按所选时区解释，相对日期以邮件发送时间为基准。正文使用当前读取的缓存。</p></details>
     </section>
-    {% if analyses %}<section><h2>已有分析</h2>{% for analysis in analyses %}<div class="mail-card"><a href="{% url 'mail_analysis' analysis.id %}">{{ analysis.category_label }}</a><p><span class="status-badge" data-tone="{{ analysis.run.status|status_tone }}">{{ analysis.run.get_status_display }}</span></p><p class="muted">{{ analysis.created_at|date:"Y-m-d H:i" }} · {{ analysis.timezone_name }}</p></div>{% endfor %}</section>{% endif %}
+    {% if analyses %}<section><h2>已有分析</h2>{% for analysis in analyses %}<div class="mail-card"><a href="{% url 'mail_analysis' analysis.id %}">{% if analysis.run.kind == 'agent_finding' %}Agent 建议依据 · {% endif %}{{ analysis.category_label }}</a><p><span class="status-badge" data-tone="{{ analysis.run.status|status_tone }}">{{ analysis.run.get_status_display }}</span></p><p class="muted">{{ analysis.created_at|date:"Y-m-d H:i" }} · {{ analysis.timezone_name }}</p></div>{% endfor %}</section>{% endif %}
   </aside>
 </div>
 {% endblock %}

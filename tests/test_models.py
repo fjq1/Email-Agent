@@ -142,8 +142,18 @@ def test_model_request_protocol_without_network(configured_providers, provider, 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("provider", ["bailian", "deepseek", "openai"])
 @pytest.mark.parametrize("native", [True, False])
+@pytest.mark.parametrize("batch", [False, True])
 def test_agent_protocol_round_trip(
-    configured_providers, provider, native, owner, mailbox, settings, monkeypatch, checkpoints
+    configured_providers,
+    provider,
+    native,
+    owner,
+    mailbox,
+    settings,
+    monkeypatch,
+    checkpoints,
+    batch,
+    client,
 ):
     import uuid
 
@@ -152,22 +162,68 @@ def test_agent_protocol_round_trip(
 
     settings.MAIL_ANALYSIS_PROVIDER = provider
     settings.AGENT_JSON_PROVIDERS = [] if native else [provider]
-    monkeypatch.setattr(mailboxes, "search_messages", lambda *a, **kw: ([], ""))
-    task, _ = create_task(owner, mailbox=mailbox, instruction="找会议", submission_key=uuid.uuid4())
+    from email_agent.models import AnalysisResult, EmailMessage
+
+    emails = (
+        [
+            EmailMessage.objects.create(
+                mailbox=mailbox,
+                provider_message_id=str(i),
+                subject=f"Notice {i}",
+                sender={"name": "Trinity Commons", "address": "office@example.org"},
+                body_loaded=True,
+                body_text=f"Paragraph {i}.\nDeadline {i}:00",
+            )
+            for i in range(1, 4)
+        ]
+        if batch
+        else []
+    )
+    reads = []
+
+    def read(account, user, pk):
+        reads.append(pk)
+        return EmailMessage.objects.get(pk=pk, mailbox=mailbox)
+
+    monkeypatch.setattr(mailboxes, "read_message", read)
+    monkeypatch.setattr(mailboxes, "search_messages", lambda *a, **kw: (emails, ""))
+    task, _ = create_task(
+        owner,
+        mailbox=mailbox,
+        instruction="总结最近3封来自于trinity commons的邮件",
+        submission_key=uuid.uuid4(),
+    )
+    steps = [
+        {"capabilities": ["mail"], "filters": {"sender": "trinity commons"}, "limit": 3},
+        {"kind": "tool", "name": "search_emails", "arguments": {"limit": 3}},
+    ]
+    if batch:
+        steps.extend(
+            [
+                {
+                    "kind": "tool",
+                    "name": "read_emails",
+                    "arguments": {"refs": ["mail_1", "mail_2", "mail_3"]},
+                },
+                {
+                    "kind": "answer",
+                    "items": [
+                        {"text": f"通知{i}", "sources": [f"mail_{i}_p2"]} for i in range(1, 4)
+                    ],
+                },
+            ]
+        )
+    else:
+        steps.append({"kind": "answer", "text": "没有结果"})
     requests = []
 
     def respond(request):
         requests.append(json.loads(request.content))
         i = len(requests)
-        text = json.dumps(
-            [
-                {"capabilities": ["mail"]},
-                {"kind": "tool", "name": "search_emails", "arguments": {"keywords": ["meeting"]}},
-                {"kind": "answer", "text": "没有结果"},
-            ][i - 1]
-        )
-        calling = i == 2 and native
-        fn = {"name": "search_emails", "arguments": json.dumps({"keywords": ["meeting"]})}
+        step = steps[i - 1]
+        text = json.dumps(step)
+        calling = step.get("kind") == "tool" and native
+        fn = {"name": step.get("name"), "arguments": json.dumps(step.get("arguments"))}
         if provider == "openai":
             output = (
                 {"id": "fc_1", "type": "function_call", "call_id": "call_1", **fn}
@@ -218,10 +274,21 @@ def test_agent_protocol_round_trip(
         with patch("openai.OpenAI", side_effect=isolated_client):
             task = advance_task(owner, task.id, 1)
     assert task.run.status == "succeeded", (task.run.last_error_code, len(requests))
-    assert (
-        len(requests) == 3 and task.usage["models"] == 3 and task.calls.get().status == "succeeded"
-    )
-    assert task.result["answer"] == "没有结果"
+    assert len(requests) == task.usage["models"] == len(steps)
+    assert not task.calls.exclude(status="succeeded").exists()
+    if batch:
+        assert task.usage["tools"] == 2 and reads == [e.pk for e in emails]
+        assert not AnalysisResult.objects.exists()
+        assert "analyze_email" not in str(requests) and "read_emails" in str(requests[1])
+        assert "mail_3_p2" in str(requests[-1])
+        assert [r["quote"] for r in task.result["sources"]] == [
+            f"Deadline {i}:00" for i in range(1, 4)
+        ]
+        client.force_login(owner)
+        page = client.get(f"/agent/tasks/{task.pk}/").content.decode()
+        assert "通知3" in page and "Deadline 3:00" in page and "#evidence-mail_3_p2" in page
+    else:
+        assert task.result["answer"] == "没有结果"
     assert bool(requests[1].get("tools")) is native
     assert "search_emails" in str(requests[1]) and "propose_email" not in str(
         requests[1].get("tools", [])

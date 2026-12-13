@@ -237,12 +237,11 @@ def test_agent_compose_conversation_then_explicit_send(
             {
                 "kind": "tool",
                 "name": "propose_email",
-                "arguments": {"to": ["recipient@example.com"], "brief": "邀请讨论项目"},
-            },
-            {
-                "subject": "项目讨论邀请",
-                "body": "你好，希望与你讨论项目。",
-                "summary": "已起草项目邀请。",
+                "arguments": {
+                    "to": ["recipient@example.com"],
+                    "subject": "项目讨论邀请",
+                    "body": "你好，希望与你讨论项目。",
+                },
             },
             {"kind": "answer", "text": "已准备草稿，请审核。"},
             {
@@ -279,7 +278,7 @@ def test_agent_compose_conversation_then_explicit_send(
     assert proposal.mailbox_id == mailbox.id and task.run.status == "succeeded"
     assert not AnalysisResult.objects.exists() and not mail_api
     assert client.post(reverse("agent"), data).status_code == 302
-    assert len(model_api[0]) == 4
+    assert len(model_api[0]) == 3
     page = client.get(reverse("action_review", args=[proposal.id]))
     assert "新邮件审核" in page.content.decode() and "让助理修改草稿" in page.content.decode()
     # 改变用户的新任务默认值，当前草稿的后续对话仍必须使用初稿平台。
@@ -292,7 +291,7 @@ def test_agent_compose_conversation_then_explicit_send(
         == 200
     )
     client.post(reverse("action_review_revise", args=[proposal.id]), first)
-    assert len(model_api[0]) == 5
+    assert len(model_api[0]) == 4
     client.post(
         reverse("action_review_revise", args=[proposal.id]),
         {
@@ -304,10 +303,10 @@ def test_agent_compose_conversation_then_explicit_send(
     )
     proposal.refresh_from_db()
     assert proposal.version == 3 and proposal.review_state == "pending"
-    assert "方便时" in model_api[0][5]["current_draft"]["body"]
-    assert model_api[0][5]["conversation"][-1]["instruction"] == "再友好一些。"
-    assert "方便时" in model_api[0][5]["conversation"][-1]["draft"]["body"]
-    assert "测试签名" not in str(model_api[0][5]["conversation"])
+    assert "方便时" in model_api[0][4]["current_draft"]["body"]
+    assert model_api[0][4]["conversation"][-1]["instruction"] == "再友好一些。"
+    assert "方便时" in model_api[0][4]["conversation"][-1]["draft"]["body"]
+    assert "测试签名" not in str(model_api[0][4]["conversation"])
     assert proposal.content["body"].count("测试签名") == 1
     client.post(
         reverse("action_review_revise", args=[proposal.id]),

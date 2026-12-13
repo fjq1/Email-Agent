@@ -41,8 +41,8 @@ def test_tools_replay_scope_and_digest(task, monkeypatch, provider):
         assert "secret-cursor" not in str(page)
     assert len(requests) == 1 and task.calls.count() == 1
     assert "owner" not in str(definitions(task))
-    assert "error" in dispatch(task, budget, "b", "read_email", {"ref": "mail_2"})
-    assert dispatch(task, budget, "c", "read_email", {"ref": "mail_1"})["messages"][0]["read"]
+    assert "error" in dispatch(task, budget, "b", "read_emails", {"refs": ["mail_2"]})
+    assert dispatch(task, budget, "c", "read_emails", {"refs": ["mail_1"]})["messages"][0]["read"]
     assert task.usage["read"] == 1
     assert "error" in dispatch(task, budget, "d", "search_emails", {"mailbox": "evil"})
     assert "error" in dispatch(task, budget, "e", "send_email", {})
@@ -56,9 +56,9 @@ def test_tools_replay_scope_and_digest(task, monkeypatch, provider):
 def test_repeat_limit(task):
     budget = Budget(task)
     for i in range(2):
-        dispatch(task, budget, str(i), "read_email", {"ref": "mail_9"})
+        dispatch(task, budget, str(i), "read_emails", {"refs": ["mail_9"]})
     with pytest.raises(StopTask):
-        dispatch(task, budget, "3", "read_email", {"ref": "mail_9"})
+        dispatch(task, budget, "3", "read_emails", {"refs": ["mail_9"]})
 
 
 def test_thread_skips_out_of_scope_message_before_body_fetch(task, monkeypatch):
@@ -116,3 +116,31 @@ def test_search_reuses_page_size_and_stops_at_scan_limit(task, monkeypatch):
     assert second["has_more"] and "page" not in second
     assert "error" in dispatch(task, budget, "c", "search_emails", {})
     assert sizes == [3, 3] and task.usage["scanned"] == MAX_SCAN
+
+
+def test_batch_checks_all_ids_before_reading_and_rejects_stale_evidence(task, monkeypatch):
+    from email_agent.agent.tools.evidence import citations
+
+    msg = EmailMessage.objects.create(
+        mailbox=task.mailbox, provider_message_id="m1", body_loaded=True, body_text="First\nSecond"
+    )
+    task.context = {"refs": {"mail_1": {"id": str(msg.pk)}}}
+    reads = []
+
+    def read(*args):
+        reads.append(args)
+        return msg
+
+    monkeypatch.setattr(mailboxes, "read_message", read)
+    budget = Budget(task)
+    assert "error" in dispatch(task, budget, "1", "read_emails", {"refs": ["mail_1", "mail_8"]})
+    assert not reads
+    dispatch(task, budget, "2", "read_emails", {"refs": ["mail_1"]})
+    key = "mail_1_p2"
+    assert citations(task, [key])[key]["quote"] == "Second"
+    with pytest.raises(ValidationError):
+        citations(task, [key], ref="mail_2")
+    msg.body_text = "Changed"
+    msg.save()
+    with pytest.raises(ValidationError):
+        citations(task, [key])

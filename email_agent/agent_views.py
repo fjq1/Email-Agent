@@ -109,6 +109,7 @@ def detail(request, task_id):
         "email_agent/agent_detail.html",
         {
             "task": task,
+            "answer_items": task.result.get("items", []),
             "run": task.run,
             "links": links,
             "suggestions": suggestions,

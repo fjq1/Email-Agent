@@ -1,7 +1,6 @@
 """Bounded observations are rebuilt from task-owned records on each decision."""
 
 import json
-from copy import deepcopy
 from zoneinfo import ZoneInfo
 
 from django.core.exceptions import ValidationError
@@ -12,10 +11,10 @@ from email_agent.intelligence.structured import count_usage, invoke
 from email_agent.services.preferences import validate_preference
 
 from . import prompts
-from .policy import MAX_TEXT, Scope
+from .policy import Scope
 from .state import Decision
 from .tools import definitions
-from .tools.mailbox import body_data, resolve
+from .tools.evidence import citations, observations
 
 
 def encode(value):
@@ -47,28 +46,6 @@ def initial_scope(task):
     return parsed.model_dump(mode="json")
 
 
-def observations(task):
-    remaining = MAX_TEXT
-    data = []
-    seen = set()
-    for call in task.calls.exclude(status="running").order_by("-pk"):
-        result = deepcopy(call.result)
-        for row in result.get("messages", []):
-            if row.get("read") and row["ref"] not in seen:
-                msg = resolve(task, row["ref"], body=True)
-                row.update(body_data(msg))
-                seen.add(row["ref"])
-                if len(row["body"]) > remaining:
-                    row["body"] = row["body"][:remaining]
-                    row["truncated"] = True
-                remaining -= len(row["body"])
-        entry = {"tool": call.tool, "result": result}
-        if search := task.context.get("searches", {}).get(call.call_key):
-            entry["search"] = search
-        data.append(entry)
-    return list(reversed(data))
-
-
 def decide(task, state, budget):
     tools = definitions(task)
     history = observations(task)
@@ -78,9 +55,15 @@ def decide(task, state, budget):
         "inputs": [{k: v for k, v in row.items() if k != "interrupt"} for row in task.inputs],
         "scope": {k: v for k, v in task.scope.items() if k != "preferences"},
         "usage": task.usage,
-        "feedback": "上次回答未通过校验。请先调用授权工具取得结果，并附可逐字核对的引文。每次只输出一项有效调用或答案。"
-        if state.get("feedback") == "retry"
-        else state.get("feedback", ""),
+        "feedback": state.get("feedback", ""),
+        "style": {
+            **{
+                k: v["value"]
+                for k, v in task.preference_snapshot.items()
+                if k in {"reply_language", "reply_tone"}
+            },
+            **{k: v for k, v in task.scope["options"].items() if v},
+        },
         "current_mailbox": task.mailbox.email_address,
         "timezone": task.timezone_name,
         "start_time": task.created_at.isoformat(),
@@ -90,7 +73,11 @@ def decide(task, state, budget):
         value, _ = invoke(task.provider, Decision, prompts.DECIDE, payload)
         return value.model_dump(mode="json")
     last = state.get("last")
-    latest = history.pop() if history and last else None
+    latest = (
+        history.pop()
+        if history and last and last["name"] in {tool["name"] for tool in tools}
+        else None
+    )
     payload["observations"] = history
     messages = [
         SystemMessage(content=prompts.DECIDE + "\n" + encode(Decision.model_json_schema())),
@@ -129,19 +116,16 @@ def checked_answer(task, decision):
     ):
         if capability in task.scope["capabilities"] and tool not in completed:
             raise ValidationError("请求缺少已完成的工具结果。")
-    refs = task.context.get("refs", {})
-    if not decision.text or (refs and not decision.sources):
-        raise ValidationError("请提供答案和已取得的逐字引文。")
-    sources = []
-    for citation in decision.sources:
-        msg = resolve(task, citation.ref, body=citation.field == "body")
-        values = {
-            "subject": msg.subject,
-            "snippet": msg.snippet[:300],
-            "sender": msg.sender.get("address", ""),
-            "body": body_data(msg)["body"],
-        }
-        if citation.quote not in values[citation.field]:
-            raise ValidationError("证据无法在已读内容定位。")
-        sources.append({**citation.model_dump(), "message_id": str(msg.pk), "subject": msg.subject})
-    return {"answer": decision.text, "sources": sources, "uncertainties": decision.uncertainties}
+    source_ids = decision.sources + [key for item in decision.items for key in item.sources]
+    if not (decision.text or decision.items) or (task.context.get("refs") and not source_ids):
+        raise ValidationError("请提供答案和 evidence 中的证据编号。")
+    sources = citations(task, source_ids)
+    items = [
+        {"text": item.text, "sources": list(dict.fromkeys(item.sources))} for item in decision.items
+    ]
+    return {
+        "answer": decision.text,
+        "items": items,
+        "sources": list(sources.values()),
+        "uncertainties": decision.uncertainties,
+    }

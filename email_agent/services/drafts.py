@@ -36,70 +36,70 @@ def draft_excerpt(content, signature):
     }
 
 
-def prepare_new_proposal(owner, result, *, draft_id, mailbox_id, instruction, preferences):
-    """模型结果保存到任务后再建审核单；重试只复用同一业务唯一键。"""
+def prepare_new_proposal(task, draft_id, content):
+    """按任务和收件人复用本地草稿，首次内容由 Agent 直接提供。"""
+    owner = task.run.owner
+    instruction = task.goal
     with transaction.atomic():
-        account = MailboxAccount.objects.select_for_update().get(pk=mailbox_id, owner=owner)
+        account = MailboxAccount.objects.select_for_update().get(pk=task.mailbox_id, owner=owner)
         key = f"compose:{draft_id}"
         proposal = ActionProposal.objects.filter(source_key=key, run__owner=owner).first()
-        if proposal is None:
-            if (
-                ActionProposal.objects.filter(
-                    mailbox=account,
-                    kind="send_email",
-                    executions__status__in=["unknown", "executing"],
-                    content__to=result["content"]["to"],
-                )
-                .filter(
-                    Q(content__subject=result["content"]["subject"])
-                    | Q(source_snapshot__instruction=instruction)
-                )
-                .exists()
-            ):
-                raise ValidationError("相同邮件发送结果待核对。")
-            source = {"instruction": instruction, "mailbox": account.email_address}
-            proposal = ActionProposal(
+        if proposal:
+            return proposal
+        if (
+            ActionProposal.objects.filter(
                 mailbox=account,
-                kind=ActionProposal.Kind.COMPOSE,
-                source_key=key,
-                preference_snapshot=preferences,
-                source_snapshot=source,
-                source_digest=fingerprint(source),
-                content=result["content"],
+                kind="send_email",
+                executions__status__in=["unknown", "executing"],
+                content__to=content["to"],
             )
-            content = result["content"]
-            proposal.content = checked_content(
-                proposal,
-                owner,
-                {
-                    **content,
-                    "version": 1,
-                },
+            .filter(
+                Q(content__subject=content["subject"]) | Q(source_snapshot__instruction=instruction)
             )
-            proposal.content_hash = fingerprint(proposal.content)
-            proposal.run = AgentRun.objects.create(owner=owner, kind="action_review")
-            proposal.save()
-            record_event(
-                proposal.run,
-                "proposal_created",
-                f"proposal:{proposal.id}:1",
-                proposal_id=str(proposal.id),
-                version=1,
-                actor_id=owner.pk,
-            )
-            DraftTurn.objects.create(
-                proposal=proposal,
-                request_id=draft_id,
-                instruction=instruction,
-                base_version=0,
-                result_version=1,
-                status=DraftTurn.Status.SUCCEEDED,
-                after=proposal.content,
-                summary=result["summary"],
-                provider=result["provider"],
-                model_name=result["model_name"],
-                usage=result["usage"],
-            )
+            .exists()
+        ):
+            raise ValidationError("相同邮件发送结果待核对。")
+        source = {"instruction": instruction, "mailbox": account.email_address}
+        proposal = ActionProposal(
+            mailbox=account,
+            kind=ActionProposal.Kind.COMPOSE,
+            source_key=key,
+            preference_snapshot=task.preference_snapshot,
+            source_snapshot=source,
+            source_digest=fingerprint(source),
+            content=content,
+        )
+        proposal.content = checked_content(
+            proposal,
+            owner,
+            {
+                **content,
+                "version": 1,
+            },
+        )
+        proposal.content_hash = fingerprint(proposal.content)
+        proposal.run = AgentRun.objects.create(owner=owner, kind="action_review")
+        proposal.save()
+        record_event(
+            proposal.run,
+            "proposal_created",
+            f"proposal:{proposal.id}:1",
+            proposal_id=str(proposal.id),
+            version=1,
+            actor_id=owner.pk,
+        )
+        DraftTurn.objects.create(
+            proposal=proposal,
+            request_id=draft_id,
+            instruction=instruction,
+            base_version=0,
+            result_version=1,
+            status=DraftTurn.Status.SUCCEEDED,
+            after=proposal.content,
+            summary="Agent 已起草新邮件。",
+            provider=task.provider,
+            model_name=task.model_name,
+        )
     return advance_proposal(proposal)
 
 
@@ -169,7 +169,6 @@ def revise_draft(proposal_id, owner, *, version, instruction, request_id):
                     conversation[-1]["previous_draft"] = draft_excerpt(history[0].before, signature)
                 result = generate_draft(
                     provider=bound_model["provider"],
-                    mode="revise",
                     instruction=instruction,
                     current=proposal.content,
                     preferences=proposal.preference_snapshot,

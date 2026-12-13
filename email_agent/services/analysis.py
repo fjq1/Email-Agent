@@ -77,9 +77,7 @@ def analyze_message(
     *,
     timezone_name=None,
     preferences=None,
-    processing_options=None,
     provider=None,
-    expected_digest=None,
 ):
     """在事务外调用模型。已有正文可分析缓存，并在结果中保留准确的输入快照。"""
     message = EmailMessage.objects.select_related("mailbox").get(
@@ -99,11 +97,7 @@ def analyze_message(
     with transaction.atomic():
         # 锁住当前邮件，串行处理重复提交；锁在模型调用前释放。
         message = EmailMessage.objects.select_for_update().get(pk=message.id, mailbox__owner=owner)
-        if expected_digest and message_digest(message) != expected_digest:
-            raise ValidationError("邮件内容已更新，请重新阅读。")
-        snapshot = source_snapshot(
-            message, zone, preferences=preferences, processing_options=processing_options
-        )
+        snapshot = source_snapshot(message, zone, preferences=preferences)
         key = analysis_input_key(message.id, snapshot, provider, config)
         analysis = AnalysisResult.objects.filter(input_key=key).first()
         if analysis is None:
@@ -126,6 +120,63 @@ def analyze_message(
                 provider=provider,
             )
     return resume_analysis(analysis.id, owner)
+
+
+@transaction.atomic
+def save_agent_finding(task, ref, result, *, use_signature):
+    """记录主模型已提取的建议，复用审核来源和候选去重，不启动单封分析。"""
+    from email_agent.intelligence.drafting import signed_body
+    from email_agent.intelligence.understanding import ground_result
+
+    entry = task.context["refs"][ref]
+    message = EmailMessage.objects.select_for_update().get(
+        pk=entry["id"], mailbox=task.mailbox, mailbox__owner=task.run.owner
+    )
+    if not entry.get("digest") or message_digest(message) != entry["digest"]:
+        raise ValidationError("邮件已变化，请重新读取。")
+    snapshot = source_snapshot(
+        message,
+        task.timezone_name,
+        preferences=task.preference_snapshot,
+        processing_options={
+            **task.scope["options"],
+            "instruction": task.goal,
+            "capabilities": task.scope["capabilities"],
+        },
+    )
+    try:
+        payload = ground_result(result, snapshot)
+    except UnderstandingError as exc:
+        raise ValidationError(str(exc)) from None
+    if draft := payload.get("reply_draft"):
+        draft["body"] = signed_body(draft["body"], task.preference_snapshot, use_signature)
+    key = fingerprint(["agent-finding-v1", str(task.pk), str(message.pk), snapshot, payload])
+    existing = AnalysisResult.objects.filter(input_key=key).first()
+    if existing:
+        return existing
+    run = AgentRun.objects.create(
+        owner=task.run.owner, kind="agent_finding", status=AgentRun.Status.SUCCEEDED
+    )
+    analysis = AnalysisResult.objects.create(
+        message=message,
+        run=run,
+        input_key=key,
+        provider=task.provider,
+        model_name=task.model_name,
+        prompt_version="agent-finding-v1",
+        timezone_name=task.timezone_name,
+        source_snapshot=snapshot,
+        payload=payload,
+    )
+    store_candidates(analysis)
+    record_event(
+        run,
+        "agent_finding_saved",
+        f"agent-finding:{analysis.pk}",
+        task_id=str(task.pk),
+        analysis_id=str(analysis.pk),
+    )
+    return analysis
 
 
 def resume_analysis(analysis_id, owner):

@@ -11,6 +11,7 @@ from . import nodes
 from .policy import MAX_CALLS, MAX_MODELS, PauseTask, ScopeRequired, StopTask
 from .state import Decision, State
 from .tools import definitions, dispatch
+from .tools.evidence import citations
 
 
 def build_graph(task, budget, saver):
@@ -19,14 +20,26 @@ def build_graph(task, budget, saver):
         task.save(update_fields=["result", "updated_at"])
         return {"route": "done", "status": status, "pending": {}, "wait": {}}
 
-    def partial(reason="budget"):
+    def partial(reason="budget", error=""):
+        sources = []
+        if reason == "unverified":
+            # Show real excerpts, never the rejected model response.
+            try:
+                sources = list(citations(task, [], excerpts=True).values())
+            except ValidationError:
+                sources = []
         return finish(
             {
                 "answer": "已达到本次处理限制，请查看已找到的邮件和建议。"
                 if reason == "budget"
-                else "未取得可验证的完整答案，请核对已找到的邮件和建议。",
+                else (
+                    "总结未通过校验。以下仅展示已核对的邮件原文片段。"
+                    if sources
+                    else "回答未通过校验，请核对处理记录和已找到的邮件。"
+                ),
+                "validation_error": error,
                 "reason": reason,
-                "sources": [],
+                "sources": sources,
             },
             "partial",
         )
@@ -67,23 +80,35 @@ def build_graph(task, budget, saver):
         try:
             decision = nodes.decide(task, state, budget)
             if decision["kind"] == "tool":
-                if len(nodes.encode(decision)) > 12000:
+                if len(nodes.encode(decision)) > 30000:
                     raise ValidationError("参数过长。")
                 if task.usage.get("tools", 0) >= MAX_CALLS:
                     return partial()
-                return {"route": "execute", "pending": decision, "feedback": ""}
+                return {
+                    "route": "execute",
+                    "pending": decision,
+                    "feedback": "",
+                    "correcting": False,
+                }
             parsed = Decision.model_validate(decision)
             if parsed.kind == "ask" and parsed.text:
                 return wait("question", parsed.text[:500], "decide")
             if parsed.kind != "answer":
                 raise ValidationError("请提供有效问题。")
             return finish(nodes.checked_answer(task, parsed))
-        except (SchemaError, InvalidOutput, ValidationError):
-            if state.get("feedback") == "retry":
-                return partial("unverified")
+        except (SchemaError, InvalidOutput, ValidationError) as exc:
+            reason = "请按 Schema 返回一个有效 JSON 对象，sources 为证据编号字符串数组。"
+            if isinstance(exc, ValidationError):
+                reason = exc.messages[0]
+            elif isinstance(exc, SchemaError):
+                error = exc.errors(include_input=False)[0]
+                reason += f" 错误字段 {str(error['loc'])[:80]} ({error['type']})"
+            if state.get("correcting") or state.get("feedback") == "retry":
+                return partial("unverified", reason)
             return {
                 "route": "decide",
-                "feedback": "retry",
+                "correcting": True,
+                "feedback": reason,
             }
 
     def execute(state):

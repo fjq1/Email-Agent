@@ -18,10 +18,15 @@
 </section>
 {% if analysis.run.status == 'succeeded' %}
   <section>
+    {% if analysis.run.kind == "agent_finding" %}
+    <h2>Agent 建议依据</h2>
+    <p>这里只列出本条建议涉及的信息。需要完整分析时，请从来源邮件打开单封分析。</p>
+    {% else %}
     <h2>{{ analysis.category_label }}</h2>
     <p>{% if analysis.payload.requires_reply %}需要回复{% else %}无需回复{% endif %} · {% if analysis.payload.contains_tasks %}包含任务候选{% else %}无任务候选{% endif %} · {% if analysis.payload.needs_review %}待人工确认{% else %}信息通知{% endif %}</p>
     {% include "email_agent/evidence.html" with evidence_list=analysis.payload.classification_evidence %}
     <h3>摘要</h3>
+    {% endif %}
     <ul>{% for finding in analysis.payload.summary %}<li>{{ finding.text }}{% include "email_agent/evidence.html" with evidence_list=finding.evidence %}</li>{% endfor %}</ul>
     {% if analysis.payload.uncertainties %}
       <h3>待确认信息</h3>

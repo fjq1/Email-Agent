@@ -49,6 +49,12 @@ class Reference(StructuredData):
     ref: str = Field(pattern=r"^mail_[0-9]+$")
 
 
+class ReadEmails(StructuredData):
+    refs: list[str] = Field(
+        min_length=1, max_length=MAX_READ, description="一次列出要阅读的所有 mail_N 引用"
+    )
+
+
 class Thread(Reference):
     page: str = Field(default="", max_length=40)
 
